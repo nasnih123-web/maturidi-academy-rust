@@ -1,0 +1,51 @@
+{
+  "generator": "python cryptography 50.0.2 Fernet; key = urlsafe_b64encode(sha256(key_material))",
+  "key_material": "fixture-encryption-key-material-v1",
+  "cases": [
+    {
+      "plaintext": "",
+      "token": "gAAAAABrDtxP6H-A2ppjl7XGAfjyWy8DLVQWNsXV0YNhUdykQKmM_XfA-iv3foq5fAHZ_6VxFlY5Z2OT9pPjYeJATkUxqG0CUQ==",
+      "padded": true
+    },
+    {
+      "plaintext": "a",
+      "token": "gAAAAABrDtxPQgUTwnzr1lhJV_4Mlqin7ip9o1-JihRhNEHYNkl3F_lbB7nS-UhAPEtQH0Q8tWI77lEcULLYZrJe_vVnvXbc0Q==",
+      "padded": true
+    },
+    {
+      "plaintext": "0123456789",
+      "token": "gAAAAABrDtxPMfaJlcbHMqvdRryLG6mqZEU-B4OvQXFE4pVA5J9MSlq1gmABhAse52l1z96UTss-hLHqVVi8gXqrspVtwb7aAw==",
+      "padded": true
+    },
+    {
+      "plaintext": "JBSWY3DPEHPK3PXP",
+      "token": "gAAAAABrDtxPPfD2UwnbsdVIczus3OTPQSTKBblhvmjhtKHb9lpAQh4r510pKplLQtWJh--7yBvelQY8ZcFVcY99OXwCQQeko6CW53D1lrPPMfYCcxWulMI=",
+      "padded": true
+    },
+    {
+      "plaintext": "sixteen-bytes-ok",
+      "token": "gAAAAABrDtxPjsQimFwbeF6xAbg2eqLGB-ZGuVWEd4jFJN1JlqHncbECk5YjgnPGj95kyfBxo1rm0wI72J4Gv__MzLzWN638HK7oMvxhpwwO_L3_st5KGmI=",
+      "padded": true
+    },
+    {
+      "plaintext": "seventeen-bytes!!",
+      "token": "gAAAAABrDtxP3PR8LFjwsk2O5Djw1FX-DsVrHfFdANDwlmtItjZD_Wdk6KtFtXlnmp3CbN_BIr-xLhfEA_b0PDirDiTOHY5CmdFnSUoG5uoVPOLlfZOGr6w=",
+      "padded": true
+    },
+    {
+      "plaintext": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+      "token": "gAAAAABrDtxPGgy2_FqK4RIwx4ANhHrraCICEHaUB54MGAqyZjytP7ffxSsxZ4ZxSXktuzx_3fk84lldE5c_0BX2eWsV6QgwHXhQGIWghmFRd6IeG0yIJKLu-RlHeo20dciiNtzRa1CY",
+      "padded": false
+    },
+    {
+      "plaintext": "example_secret_0123456789abcdefghijklmnopq",
+      "token": "gAAAAABrEBD0EdA4f6C-xBACYuZ9eFV1u3P9CKlPLCvCSDnzEiyJ6cjcOtN8NxaxnZcozkGsBwZYsqOk1xnDSMO46O-WBpgWjIMbGnE4UR6-o0_TLU3-NT0a_Q1f0FzZ2zLFHJOF7FYU",
+      "padded": false
+    },
+    {
+      "plaintext": "مفتاح سري",
+      "token": "gAAAAABrDtxPcWpk-KOAqEGFxGgSpOG9gyRfPfdrJ_HnUUDPz7rBmMEHtbFO9j4fyXWvZCIFVfA6tpEbkEjri7OV6ZMnX1hmTfmZXc0jH2Gq4kVV6qrMSZk=",
+      "padded": true
+    }
+  ]
+}
