@@ -23,11 +23,24 @@ use axum::{
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, Uri},
-    response::Json,
+    response::{IntoResponse, Json, Response},
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{json, Map, Value};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{
+        client::IntoClientRequest,
+        protocol::{frame::coding::CloseCode as TgCloseCode, CloseFrame as TgCloseFrame},
+        Message as TgMessage,
+    },
+};
 use uuid::Uuid;
+
+use axum::extract::ws::{
+    rejection::WebSocketUpgradeRejection, CloseFrame as AxCloseFrame, Message as AxMessage,
+    WebSocket, WebSocketUpgrade,
+};
 
 use crate::authn::{authenticate, require_permission, AuthCtx};
 use crate::db::{new_id, utc_now, Arg, Db, DynRow, IntoArg};
@@ -913,12 +926,29 @@ pub async fn delete_mistake(
 }
 
 /// `POST /api/v1/quran/hifz/attempts/{attempt_id}/dispute`.
+///
+/// Original PR #197 made the dispute a calibration signal (ADR-181):
+/// Python flags the score, recomputes the user's personal thresholds
+/// from scratch (`calibrate_user_thresholds`), and
+/// on a fresh False → True flag records the (expected phoneme → heard
+/// phoneme) pair in `hifz_dispute_feedback`. The phoneme pair needs the
+/// word→phoneme mapping, which lives only in the Python toolchain
+/// (ADR-031: no ASR/phoneme stack in the Rust binary). So, after the
+/// native auth + ownership checks:
+/// - `SIDECAR_URL` set and the sidecar answers with a non-5xx → the
+///   request is forwarded and its answer relayed: the sidecar runs the
+///   whole Python `dispute_word` (flag + calibration + feedback) on the
+///   shared database, byte-for-byte Python behaviour;
+/// - sidecar unset, unreachable or 5xx → native fallback: flag +
+///   calibration (pure SQL, ported here), feedback skipped — exactly
+///   what Python itself does when its mapping is unavailable
+///   (`record_dispute_feedback` returns False, the dispute stands).
 pub async fn dispute_word(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(attempt_id_s): Path<String>,
     body: Bytes,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let ctx = authenticate(&state, &headers, "/api/v1/quran/hifz/attempts").await?;
     let attempt_id = parse_path_uuid(&attempt_id_s, "attempt_id")?;
     let parsed = parse_body(&body)?;
@@ -953,15 +983,163 @@ pub async fn dispute_word(
             ));
         }
     }
+    if let Some(resp) = forward_dispute(&state, &headers, &attempt_id_s, &body).await {
+        return Ok(resp);
+    }
     db.execute(
         "UPDATE hifz_word_scores SET disputed = TRUE WHERE id = ?",
         &[(word_score_id).into_arg()],
     )
     .await?;
+    calibrate_user_thresholds(db, ctx.user.id).await?;
+    tracing::warn!(
+        "hifz dispute feedback skipped: sidecar unavailable (phoneme mapping is Python-only)"
+    );
     Ok(Json(json!({
         "word_score_id": word_score_id.to_string(),
         "disputed": true,
-    })))
+    }))
+    .into_response())
+}
+
+/// Forward the dispute to the sidecar (ADR-181). `None` means "fall
+/// back to native": sidecar unset, unreachable, timed out, or 5xx.
+async fn forward_dispute(
+    state: &AppState,
+    headers: &HeaderMap,
+    attempt_id: &str,
+    body: &Bytes,
+) -> Option<Response> {
+    let base = state.config.sidecar_url.as_deref()?;
+    let url = format!(
+        "{}/api/v1/quran/hifz/attempts/{attempt_id}/dispute",
+        base.trim_end_matches('/')
+    );
+    let mut request = state
+        .client
+        .post(&url)
+        .timeout(Duration::from_secs(15))
+        .header(axum::http::header::CONTENT_TYPE, "application/json");
+    for name in [
+        axum::http::header::AUTHORIZATION,
+        axum::http::header::ACCEPT_LANGUAGE,
+        axum::http::header::USER_AGENT,
+    ] {
+        if let Some(v) = headers.get(&name) {
+            request = request.header(name, v);
+        }
+    }
+    let upstream = request.body(body.clone()).send().await.ok()?;
+    let status = upstream.status();
+    if status.is_server_error() {
+        return None;
+    }
+    let content_type = upstream
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .cloned();
+    let bytes = upstream.bytes().await.ok()?;
+    let mut builder = Response::builder().status(status.as_u16());
+    if let Some(ct) = content_type {
+        builder = builder.header(axum::http::header::CONTENT_TYPE, ct);
+    }
+    builder.body(axum::body::Body::from(bytes)).ok()
+}
+
+/// Personal-threshold floors and gates — `hifz_service.py`
+/// (`_CALIBRATED_GREEN`, `_CALIBRATED_AMBER`, `_MIN_HISTORY_WORDS`,
+/// `_MIN_STATUS_WORDS`, `_DISPUTE_RATE_TO_CALIBRATE`).
+const CALIBRATED_GREEN: f64 = 0.65;
+const CALIBRATED_AMBER: f64 = 0.30;
+const MIN_HISTORY_WORDS: i64 = 100;
+const MIN_STATUS_WORDS: i64 = 10;
+const DISPUTE_RATE_TO_CALIBRATE: f64 = 0.5;
+
+/// `calibrate_user_thresholds` — recompute the personal thresholds
+/// from the user's whole dispute history (anti-drift: always from
+/// scratch, overwriting the stored values; NULL = not calibrated).
+/// Returns (green, amber).
+pub(crate) async fn calibrate_user_thresholds(
+    db: &Db,
+    user_id: Uuid,
+) -> Result<(Option<f64>, Option<f64>), ApiError> {
+    let rows = db
+        .fetch_all(
+            "SELECT ws.status, ws.disputed, COUNT(*) AS n FROM hifz_word_scores ws \
+             JOIN hifz_attempts a ON ws.attempt_id = a.id WHERE a.user_id = ? \
+             GROUP BY ws.status, ws.disputed",
+            &[(user_id).into_arg()],
+        )
+        .await?;
+    // status -> (not disputed, disputed)
+    let mut counts: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut total: i64 = 0;
+    for r in &rows {
+        let status: String = r.try_get("status")?;
+        let disputed: bool = r.try_get("disputed")?;
+        let n: i64 = r.try_get("n")?;
+        let slot = counts.entry(status).or_insert((0, 0));
+        if disputed {
+            slot.1 += n;
+        } else {
+            slot.0 += n;
+        }
+        total += n;
+    }
+    let mut green: Option<f64> = None;
+    let mut amber: Option<f64> = None;
+    if total >= MIN_HISTORY_WORDS {
+        let (c_plain, c_disp) = counts.get("close").copied().unwrap_or((0, 0));
+        let close_total = c_plain + c_disp;
+        if close_total >= MIN_STATUS_WORDS
+            && c_disp as f64 / close_total as f64 >= DISPUTE_RATE_TO_CALIBRATE
+        {
+            green = Some(CALIBRATED_GREEN);
+        }
+        let (w_plain, w_disp) = counts.get("wrong").copied().unwrap_or((0, 0));
+        let wrong_total = w_plain + w_disp;
+        if wrong_total >= MIN_STATUS_WORDS
+            && w_disp as f64 / wrong_total as f64 >= DISPUTE_RATE_TO_CALIBRATE
+        {
+            amber = Some(CALIBRATED_AMBER);
+        }
+    }
+    let now = utc_now();
+    let existing = db
+        .fetch_optional(
+            "SELECT user_id FROM hifz_user_settings WHERE user_id = ?",
+            &[(user_id).into_arg()],
+        )
+        .await?;
+    if existing.is_none() {
+        db.execute(
+            "INSERT INTO hifz_user_settings (user_id, freeze_on_error, mistake_detection, \
+             tashkeel_detection, resumable_sessions, hide_ayah_markers, daily_goal_ayahs, \
+             green_threshold, amber_threshold, created_at, updated_at) \
+             VALUES (?, FALSE, TRUE, TRUE, FALSE, FALSE, 0, ?, ?, ?, ?)",
+            &[
+                (user_id).into_arg(),
+                green.into_arg(),
+                amber.into_arg(),
+                (now).into_arg(),
+                (now).into_arg(),
+            ],
+        )
+        .await?;
+    } else {
+        db.execute(
+            "UPDATE hifz_user_settings SET green_threshold = ?, amber_threshold = ?, \
+             updated_at = ? WHERE user_id = ?",
+            &[
+                green.into_arg(),
+                amber.into_arg(),
+                (now).into_arg(),
+                (user_id).into_arg(),
+            ],
+        )
+        .await?;
+    }
+    Ok((green, amber))
 }
 
 // --- user settings -------------------------------------------------------------
@@ -975,6 +1153,8 @@ fn settings_out(row: Option<&DynRow>) -> Result<Value, ApiError> {
             "resumable_sessions": false,
             "hide_ayah_markers": false,
             "daily_goal_ayahs": 0,
+            "green_threshold": Value::Null,
+            "amber_threshold": Value::Null,
             "updated_at": Value::Null,
         })),
         Some(r) => {
@@ -986,6 +1166,8 @@ fn settings_out(row: Option<&DynRow>) -> Result<Value, ApiError> {
                 "resumable_sessions": r.try_get::<bool, _>("resumable_sessions")?,
                 "hide_ayah_markers": r.try_get::<bool, _>("hide_ayah_markers")?,
                 "daily_goal_ayahs": r.try_get::<i32, _>("daily_goal_ayahs")?,
+                "green_threshold": r.try_get::<Option<f64>, _>("green_threshold")?,
+                "amber_threshold": r.try_get::<Option<f64>, _>("amber_threshold")?,
                 "updated_at": iso_opt(updated_at),
             }))
         }
@@ -2434,6 +2616,8 @@ pub async fn hifz_dashboard(
             json!({ "surah": s, "ayah": a, "mistake_count": n })
         })
         .collect();
+    let today_counts = today_score_counts(db, user_id, today).await?;
+    let juz_progress = juz_progress(db, user_id).await?;
     Ok(Json(json!({
         "attempts": attempt_count,
         "graded_words": graded,
@@ -2449,7 +2633,99 @@ pub async fn hifz_dashboard(
         "due_ayahs": due.into_iter().take(10).collect::<Vec<_>>(),
         "plans": plans,
         "weakest_ayahs": weakest,
+        "today_counts": counts_json(today_counts),
+        "juz_progress": juz_progress,
     })))
+}
+
+/// Today's word-score counts (UTC day, by `hifz_word_scores.created_at`)
+/// — `hifz_plan_service.dashboard` `today_counts` (original PR #195).
+/// `basmala` rows are not counted, like Python's fixed four-key dict.
+async fn today_score_counts(
+    db: &Db,
+    user_id: Uuid,
+    today: NaiveDate,
+) -> Result<[i64; 4], ApiError> {
+    let today_start = today
+        .and_hms_opt(0, 0, 0)
+        .map(|d| d.and_utc())
+        .unwrap_or_else(utc_now);
+    let rows = db
+        .fetch_all(
+            "SELECT ws.status, COUNT(*) AS n FROM hifz_word_scores ws \
+             JOIN hifz_attempts a ON ws.attempt_id = a.id \
+             WHERE a.user_id = ? AND ws.created_at >= ? GROUP BY ws.status",
+            &[(user_id).into_arg(), (today_start).into_arg()],
+        )
+        .await?;
+    let mut out = [0i64; 4];
+    for r in &rows {
+        let status: String = r.try_get("status")?;
+        let n: i64 = r.try_get("n")?;
+        match status.as_str() {
+            "correct" => out[0] = n,
+            "close" => out[1] = n,
+            "wrong" => out[2] = n,
+            "skipped" => out[3] = n,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Per-juz' progress — `hifz_plan_service.dashboard` `juz_progress`
+/// (original PR #195). An ayah is "clean" when its newest session's
+/// scores (all rows of the attempt with the newest `created_at` that
+/// scored it) hold neither `wrong` nor `skipped`.
+async fn juz_progress(db: &Db, user_id: Uuid) -> Result<Vec<Value>, ApiError> {
+    let totals = crate::hifz_logic::juz_ayah_counts(|s| get_surah(s).map(|m| m.ayahs).unwrap_or(0));
+    let rows = db
+        .fetch_all(
+            "SELECT ws.surah, ws.ayah, ws.status, a.created_at FROM hifz_word_scores ws \
+             JOIN hifz_attempts a ON ws.attempt_id = a.id WHERE a.user_id = ? \
+             ORDER BY a.created_at DESC",
+            &[(user_id).into_arg()],
+        )
+        .await?;
+    let mut latest: HashMap<(i32, i32), (DateTime<Utc>, HashSet<String>)> = HashMap::new();
+    for r in &rows {
+        let surah: i32 = r.try_get("surah")?;
+        let ayah: i32 = r.try_get("ayah")?;
+        let status: String = r.try_get("status")?;
+        let created: DateTime<Utc> = r.try_get("created_at")?;
+        match latest.get_mut(&(surah, ayah)) {
+            None => {
+                let mut set = HashSet::new();
+                set.insert(status);
+                latest.insert((surah, ayah), (created, set));
+            }
+            Some(entry) => {
+                if entry.0 == created {
+                    entry.1.insert(status);
+                }
+            }
+        }
+    }
+    let mut clean_by_juz: HashMap<i32, i64> = HashMap::new();
+    for ((surah, ayah), (_, statuses)) in &latest {
+        if !statuses.contains("wrong") && !statuses.contains("skipped") {
+            *clean_by_juz
+                .entry(crate::hifz_logic::juz_of(*surah, *ayah))
+                .or_insert(0) += 1;
+        }
+    }
+    Ok(totals
+        .into_iter()
+        .map(|t| {
+            json!({
+                "juz": t.juz,
+                "start_surah": t.start_surah,
+                "start_ayah": t.start_ayah,
+                "total_ayahs": t.total_ayahs,
+                "clean_ayahs": clean_by_juz.get(&t.juz).copied().unwrap_or(0),
+            })
+        })
+        .collect())
 }
 
 /// Shared due-list computation for the dashboard (no HTTP wrapper).
@@ -3868,17 +4144,10 @@ pub async fn data_purge(
     })))
 }
 
-// --- live stream (not portable) -------------------------------------------------
+// --- live stream: forwarded to the sidecar (ADR-183) ---------------------------
 
-/// `WS /api/v1/quran/hifz/attempts/{attempt_id}/stream` — the live
-/// reading stream needs a stateful WebSocket holding a native
-/// sherpa-onnx recognizer in memory; the Rust binary has no ASR
-/// (ADR-031), and there is no sidecar route for it either (ADR-134
-/// covers only the 8 listed sidecar routes). This explicit 503 keeps
-/// the failure honest. Use the Python sidecar directly (its own WS
-/// stream endpoint) for live streaming.
-pub async fn hifz_stream_unavailable() -> ApiResult<(StatusCode, Json<Value>)> {
-    Ok((
+fn hifz_live_unavailable() -> Response {
+    (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({
             "error": {
@@ -3888,5 +4157,141 @@ pub async fn hifz_stream_unavailable() -> ApiResult<(StatusCode, Json<Value>)> {
             },
             "request_id": Uuid::new_v4().to_string(),
         })),
-    ))
+    )
+        .into_response()
+}
+
+/// The sidecar WebSocket URL for this request: `SIDECAR_URL` with its
+/// `http(s)` scheme swapped for `ws(s)`, plus the same path and query
+/// (the `?ticket=` handshake travels unchanged; the sidecar redeems it
+/// against the shared `ws_tickets` table).
+fn sidecar_ws_url(base: &str, uri: &Uri) -> Option<String> {
+    let base = base.trim_end_matches('/');
+    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else if base.starts_with("ws://") || base.starts_with("wss://") {
+        base.to_string()
+    } else {
+        return None;
+    };
+    let pq = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+    Some(format!("{ws_base}{pq}"))
+}
+
+/// `WS /api/v1/quran/hifz/attempts/{attempt_id}/stream` — the live
+/// reading stream holds a native sherpa-onnx recognizer, which the
+/// Rust binary does not have (ADR-031). Since ADR-183 it is the ninth
+/// sidecar-contract route: the binary opens the same WebSocket on
+/// the sidecar FIRST (so a dead sidecar is an honest HTTP 503
+/// `hifz_live_unavailable` before any upgrade), then upgrades the
+/// client and relays every frame both ways, close codes included
+/// (4401 / 4400 / 4404 / 4409 / 4500 come from the sidecar untouched).
+/// Auth, origin, limits and the whole message protocol stay the
+/// sidecar's: the binary forwards `Authorization`, `Origin`,
+/// `User-Agent`, `Accept-Language` and the query string, and never
+/// reads a frame. A plain (non-upgrade) GET, or no `SIDECAR_URL`,
+/// keeps the explicit 503.
+pub async fn hifz_stream(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    let Ok(ws) = ws else {
+        return hifz_live_unavailable();
+    };
+    let Some(url) = state
+        .config
+        .sidecar_url
+        .as_deref()
+        .and_then(|base| sidecar_ws_url(base, &uri))
+    else {
+        return hifz_live_unavailable();
+    };
+    let Ok(mut request) = url.as_str().into_client_request() else {
+        return hifz_live_unavailable();
+    };
+    for name in [
+        axum::http::header::AUTHORIZATION,
+        axum::http::header::ORIGIN,
+        axum::http::header::USER_AGENT,
+        axum::http::header::ACCEPT_LANGUAGE,
+    ] {
+        if let Some(v) = headers.get(&name) {
+            request.headers_mut().insert(name, v.clone());
+        }
+    }
+    let connect = tokio::time::timeout(Duration::from_secs(10), connect_async(request)).await;
+    let upstream = match connect {
+        Ok(Ok((stream, _resp))) => stream,
+        _ => return hifz_live_unavailable(),
+    };
+    ws.on_upgrade(move |client| relay_ws(client, upstream))
+}
+
+type UpstreamWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+fn client_to_upstream(msg: AxMessage) -> TgMessage {
+    match msg {
+        AxMessage::Text(t) => TgMessage::Text(t.as_str().into()),
+        AxMessage::Binary(b) => TgMessage::Binary(b),
+        AxMessage::Ping(b) => TgMessage::Ping(b),
+        AxMessage::Pong(b) => TgMessage::Pong(b),
+        AxMessage::Close(frame) => TgMessage::Close(frame.map(|f| TgCloseFrame {
+            code: TgCloseCode::from(f.code),
+            reason: f.reason.as_str().into(),
+        })),
+    }
+}
+
+fn upstream_to_client(msg: TgMessage) -> Option<AxMessage> {
+    match msg {
+        TgMessage::Text(t) => Some(AxMessage::Text(t.as_str().into())),
+        TgMessage::Binary(b) => Some(AxMessage::Binary(b)),
+        TgMessage::Ping(b) => Some(AxMessage::Ping(b)),
+        TgMessage::Pong(b) => Some(AxMessage::Pong(b)),
+        TgMessage::Close(frame) => Some(AxMessage::Close(frame.map(|f| AxCloseFrame {
+            code: u16::from(f.code),
+            reason: f.reason.as_str().into(),
+        }))),
+        TgMessage::Frame(_) => None,
+    }
+}
+
+/// Relay frames both ways until either side closes; a close frame is
+/// forwarded to the other side before both halves stop.
+async fn relay_ws(client: WebSocket, upstream: UpstreamWs) {
+    use futures_util::{SinkExt, StreamExt};
+    let (mut client_tx, mut client_rx) = client.split();
+    let (mut up_tx, mut up_rx) = upstream.split();
+    let to_upstream = async {
+        while let Some(Ok(msg)) = client_rx.next().await {
+            let closing = matches!(msg, AxMessage::Close(_));
+            if up_tx.send(client_to_upstream(msg)).await.is_err() || closing {
+                break;
+            }
+        }
+        let _ = up_tx.close().await;
+    };
+    let to_client = async {
+        while let Some(Ok(msg)) = up_rx.next().await {
+            let closing = matches!(msg, TgMessage::Close(_));
+            if let Some(out) = upstream_to_client(msg) {
+                if client_tx.send(out).await.is_err() {
+                    break;
+                }
+            }
+            if closing {
+                break;
+            }
+        }
+        let _ = client_tx.close().await;
+    };
+    tokio::select! {
+        _ = to_upstream => {}
+        _ = to_client => {}
+    }
 }

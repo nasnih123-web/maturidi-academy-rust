@@ -69,6 +69,7 @@ mod routes_api_keys;
 mod routes_articles;
 mod routes_auth;
 mod routes_calculators;
+mod routes_children;
 mod routes_content;
 mod routes_fatwa;
 mod routes_finance;
@@ -1002,7 +1003,7 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route(
                 "/api/v1/quran/hifz/attempts/{attempt_id}/stream",
-                get(routes_hifz::hifz_stream_unavailable),
+                get(routes_hifz::hifz_stream),
             )
             .route(
                 "/api/v1/quran/hifz/mistakes/{mistake_id}",
@@ -1106,6 +1107,63 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/v1/quran/hifz/data/purge",
                 post(routes_hifz::data_purge),
+            );
+    }
+    // Quran children section — original PR #205 (ADR-182): 8 public /
+    // authenticated routes + 7 CRM routes (platform.settings).
+    if unit_native("QURAN") {
+        router = router
+            .route(
+                "/api/v1/quran/children/surahs/{surah}/videos",
+                get(routes_children::list_surah_videos),
+            )
+            .route(
+                "/api/v1/quran/children/surahs/{surah}/quiz",
+                get(routes_children::list_surah_quiz),
+            )
+            .route(
+                "/api/v1/quran/children/offline-pack",
+                get(routes_children::offline_pack),
+            )
+            .route(
+                "/api/v1/quran/children/offline-pack/whole-quran",
+                get(routes_children::whole_quran_pack),
+            )
+            .route(
+                "/api/v1/quran/children/surahs/{surah}/quiz/submit",
+                post(routes_children::submit_quiz),
+            )
+            .route(
+                "/api/v1/quran/children/progress/listen",
+                post(routes_children::record_listen),
+            )
+            .route(
+                "/api/v1/quran/children/progress",
+                get(routes_children::get_progress),
+            )
+            .route(
+                "/api/v1/quran/children/dashboard",
+                get(routes_children::dashboard),
+            )
+            .route(
+                "/api/v1/admin/quran/children/surahs/{surah}/videos",
+                post(routes_children::link_video),
+            )
+            .route(
+                "/api/v1/admin/quran/children/surahs/{surah}/videos/order",
+                put(routes_children::reorder_videos),
+            )
+            .route(
+                "/api/v1/admin/quran/children/surahs/{surah}/videos/{item_id}",
+                delete(routes_children::unlink_video),
+            )
+            .route(
+                "/api/v1/admin/quran/children/questions",
+                get(routes_children::list_admin_questions).post(routes_children::create_question),
+            )
+            .route(
+                "/api/v1/admin/quran/children/questions/{question_id}",
+                patch(routes_children::update_question).delete(routes_children::delete_question),
             );
     }
     if unit_native("PLACES") {
@@ -1262,6 +1320,10 @@ pub fn build_router(state: AppState) -> Router {
                     .put(routes_library::admin_update)
                     .delete(routes_library::admin_delete)
                     .layer(DefaultBodyLimit::disable()),
+            )
+            .route(
+                "/api/v1/admin/library/items/{item_id}/permanent",
+                delete(routes_library::purge_item),
             )
             .route(
                 "/api/v1/admin/library/items/{item_id}/transition",

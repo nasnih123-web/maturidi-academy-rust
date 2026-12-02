@@ -753,3 +753,128 @@ pub fn build_passages(
     }
     Ok(passages)
 }
+
+// ---------------------------------------------------------------------------
+// The thirty juz' — fixed mushaf boundaries (Kufan count, 6236 ayahs).
+// Mirrors `hifz_plan.py` `JUZ_STARTS` / `juz_of` / `juz_ayah_counts`
+// (original PR #197/#205, ADR-181).
+// ---------------------------------------------------------------------------
+
+/// First (surah, ayah) of each juz', 1..=30.
+pub const JUZ_STARTS: [(i32, i32); 30] = [
+    (1, 1),
+    (2, 142),
+    (2, 253),
+    (3, 93),
+    (4, 24),
+    (4, 148),
+    (5, 82),
+    (6, 111),
+    (7, 88),
+    (8, 41),
+    (9, 93),
+    (11, 6),
+    (12, 53),
+    (15, 1),
+    (17, 1),
+    (18, 75),
+    (21, 1),
+    (23, 1),
+    (25, 21),
+    (27, 56),
+    (29, 46),
+    (33, 31),
+    (36, 28),
+    (39, 32),
+    (41, 47),
+    (46, 1),
+    (51, 31),
+    (58, 1),
+    (67, 1),
+    (78, 1),
+];
+
+/// Juz' number (1..=30) of one ayah — Python `juz_of`.
+pub fn juz_of(surah: i32, ayah: i32) -> i32 {
+    let mut juz = 1;
+    for (i, start) in JUZ_STARTS.iter().enumerate() {
+        if (surah, ayah) >= *start {
+            juz = i as i32 + 1;
+        } else {
+            break;
+        }
+    }
+    juz
+}
+
+/// One juz' row of `juz_ayah_counts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JuzTotal {
+    pub juz: i32,
+    pub start_surah: i32,
+    pub start_ayah: i32,
+    pub total_ayahs: i64,
+}
+
+/// Ayah count of every juz', from the per-surah ayah counts
+/// (`ayah_counts(s)` = ayahs of surah `s`) — Python `juz_ayah_counts`.
+pub fn juz_ayah_counts(ayah_counts: impl Fn(i32) -> i32) -> Vec<JuzTotal> {
+    let mut totals = Vec::with_capacity(30);
+    for j in 1..=30usize {
+        let (start_surah, start_ayah) = JUZ_STARTS[j - 1];
+        let (end_surah, end_ayah) = if j < 30 {
+            JUZ_STARTS[j]
+        } else {
+            (114, ayah_counts(114) + 1)
+        };
+        let mut total: i64 = 0;
+        for s in start_surah..=end_surah {
+            let count = ayah_counts(s);
+            let first = if s == start_surah { start_ayah } else { 1 };
+            let last = if s == end_surah { end_ayah - 1 } else { count };
+            if last >= first {
+                total += (last - first + 1) as i64;
+            }
+        }
+        totals.push(JuzTotal {
+            juz: j as i32,
+            start_surah,
+            start_ayah,
+            total_ayahs: total,
+        });
+    }
+    totals
+}
+
+#[cfg(test)]
+mod juz_tests {
+    use super::*;
+
+    fn ayahs(s: i32) -> i32 {
+        crate::quran_data::get_surah(s)
+            .map(|m| m.ayahs)
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn juz_of_boundaries() {
+        assert_eq!(juz_of(1, 1), 1);
+        assert_eq!(juz_of(2, 141), 1);
+        assert_eq!(juz_of(2, 142), 2);
+        assert_eq!(juz_of(18, 74), 15);
+        assert_eq!(juz_of(18, 75), 16);
+        assert_eq!(juz_of(78, 1), 30);
+        assert_eq!(juz_of(114, 6), 30);
+    }
+
+    #[test]
+    fn juz_totals_cover_the_mushaf() {
+        let totals = juz_ayah_counts(ayahs);
+        assert_eq!(totals.len(), 30);
+        let sum: i64 = totals.iter().map(|t| t.total_ayahs).sum();
+        assert_eq!(sum, 6236);
+        assert_eq!(totals[0].total_ayahs, 148);
+        assert_eq!(totals[29].start_surah, 78);
+        assert_eq!(totals[29].total_ayahs, 564);
+    }
+}

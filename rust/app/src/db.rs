@@ -1359,7 +1359,9 @@ CREATE TABLE hifz_word_scores (
     status TEXT NOT NULL, prob FLOAT NOT NULL DEFAULT 0, heard TEXT,
     mistake_type TEXT, disputed BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ,
-    UNIQUE (attempt_id, surah, ayah, word_index)
+    UNIQUE (attempt_id, surah, ayah, word_index),
+    CONSTRAINT ck_hifz_word_score_status
+        CHECK (status IN ('correct', 'close', 'wrong', 'skipped', 'basmala'))
 );
 CREATE TABLE hifz_mistakes (
     id UUID PRIMARY KEY, attempt_id UUID NOT NULL, user_id UUID NOT NULL,
@@ -1374,8 +1376,18 @@ CREATE TABLE hifz_user_settings (
     resumable_sessions BOOLEAN NOT NULL DEFAULT FALSE,
     hide_ayah_markers BOOLEAN NOT NULL DEFAULT FALSE,
     daily_goal_ayahs INTEGER NOT NULL DEFAULT 0,
-    created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ
+    created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ,
+    green_threshold FLOAT, amber_threshold FLOAT
 );
+-- Original PR #197 (migration 0bbafe04a61a, ADR-181): dispute feedback pairs.
+CREATE TABLE hifz_dispute_feedback (
+    id UUID PRIMARY KEY, user_id UUID NOT NULL,
+    expected_phoneme VARCHAR(120) NOT NULL, heard_phoneme VARCHAR(120) NOT NULL,
+    count INTEGER NOT NULL DEFAULT 1,
+    created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL,
+    CONSTRAINT uq_hifz_dispute_feedback_pair UNIQUE (user_id, expected_phoneme, heard_phoneme)
+);
+CREATE INDEX ix_hifz_dispute_feedback_user_id ON hifz_dispute_feedback (user_id);
 CREATE TABLE hifz_listen_positions (
     user_id UUID PRIMARY KEY, reciter TEXT NOT NULL DEFAULT 'alafasy',
     surah INTEGER NOT NULL DEFAULT 1, ayah INTEGER NOT NULL DEFAULT 1,
@@ -1454,6 +1466,38 @@ CREATE TABLE staff_members (
     department JSONB NOT NULL, joined_date DATE, is_active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ
 );
+-- Quran children section - original PR #205, migration 0f64b32a1eae (ADR-182)
+CREATE TABLE children_surah_videos (
+    id UUID PRIMARY KEY, surah INTEGER NOT NULL, item_id UUID NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMPTZ NOT NULL,
+    CONSTRAINT uq_children_surah_videos_surah_item UNIQUE (surah, item_id)
+);
+CREATE INDEX ix_children_surah_videos_surah ON children_surah_videos (surah);
+CREATE INDEX ix_children_surah_videos_item_id ON children_surah_videos (item_id);
+CREATE TABLE children_quiz_questions (
+    id UUID PRIMARY KEY, surah INTEGER NOT NULL, question_type VARCHAR(16) NOT NULL,
+    source VARCHAR(16) NOT NULL DEFAULT 'crm', payload JSONB NOT NULL,
+    is_active BOOLEAN DEFAULT TRUE, created_by UUID,
+    created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ
+);
+CREATE INDEX ix_children_quiz_questions_surah ON children_quiz_questions (surah);
+CREATE TABLE children_quiz_attempts (
+    id UUID PRIMARY KEY, user_id UUID NOT NULL, surah INTEGER NOT NULL,
+    question_type VARCHAR(16) NOT NULL, question_ids JSONB NOT NULL DEFAULT '[]',
+    answers JSONB NOT NULL DEFAULT '{}', correct_count INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0, stars INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX ix_children_quiz_attempts_user_id ON children_quiz_attempts (user_id);
+CREATE TABLE children_progress (
+    id UUID PRIMARY KEY, user_id UUID NOT NULL, surah INTEGER NOT NULL,
+    stars INTEGER NOT NULL DEFAULT 0, status VARCHAR(16) NOT NULL DEFAULT 'not_started',
+    last_ayah INTEGER NOT NULL DEFAULT 1, listened_ayahs INTEGER NOT NULL DEFAULT 0,
+    quiz_done BOOLEAN NOT NULL DEFAULT FALSE, match_done BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ,
+    CONSTRAINT uq_children_progress_user_surah UNIQUE (user_id, surah)
+);
+CREATE INDEX ix_children_progress_user_id ON children_progress (user_id);
 "#;
 
 /// Apply `TEST_SCHEMA` to a pool (sqlite tests only).

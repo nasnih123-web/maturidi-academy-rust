@@ -14,7 +14,7 @@ executable coverage lives in `rust/app/tests/wave9_pr1.rs` (PR-1) and
   faster-whisper) — ADR-137.
 - `pr1-04-metrics.json` — `GET /metrics` → 200 native Prometheus
   exposition (ADR-136).
-- `pr1-05-openapi.json` — `GET /openapi.json` → 200, 471 route+method
+- `pr1-05-openapi.json` — `GET /openapi.json` → 200, 487 route+method
   combos (ADR-139/148).
 - `pr1-06-static-404.json` — `GET /static/__cutover_probe__.woff2` → 404
   `http_error` (ADR-140).
@@ -58,3 +58,28 @@ PR-3 contract docs (not request/response cases):
 - `workers-verification.md` — what PR-3 proved about the Python
   ARQ workers locally, and what only staging can prove.
 - `storage-migration.md` — the local → S3 migration procedure.
+
+Original-main sync cases (original PRs #195/#196/#197/#205, ADR-180–185),
+in `port/`. Documentation cases like the ones above; the executable
+coverage lives in `rust/app/tests/wave9_port.rs` (sqlite + the
+`wave9_port_pg_smoke` Postgres smoke).
+
+- `port/port-01-children-videos.json` — children video links: link,
+  public list, reorder, unlink (and their 404/409/422s).
+- `port/port-02-children-questions.json` — CRM quiz questions: create,
+  list, patch, soft delete.
+- `port/port-03-children-quiz.json` — public quiz (3 auto mcq + CRM) and
+  submit with the star rules.
+- `port/port-04-children-progress-dashboard.json` — listen progress,
+  progress list, dashboard.
+- `port/port-05-children-offline-pack.json` — per-surah and whole-Quran
+  offline pack manifests.
+- `port/port-06-library-permanent-delete.json` — 409
+  `item_not_archived`, then archive → permanent delete.
+- `port/port-07-quran-editions.json` — `?editions=` on the surah bundle.
+- `port/port-08-hifz-dashboard-settings.json` — `today_counts`,
+  `juz_progress`, `green_threshold` / `amber_threshold`.
+- `port/port-09-hifz-dispute.json` — dispute with no sidecar (native
+  flag + calibration) and with a sidecar (forwarded).
+- `port/port-10-hifz-stream-relay.json` — the hifz live stream relayed
+  to the sidecar WebSocket; 503 when the sidecar is down.

@@ -1,0 +1,31 @@
+{
+  "case": "port-09 hifz dispute (original PR #197, ADR-181)",
+  "description": "POST /quran/hifz/attempts/{id}/dispute {word_score_id}. SIDECAR_URL set and the sidecar answers non-5xx -> forwarded, its answer relayed (sidecar runs flag + calibration + phoneme feedback). Sidecar unset/unreachable/5xx -> native: flag + calibrate_user_thresholds (100 words min, 10 per status, 50% dispute rate -> green 0.65 / amber 0.30); feedback skipped (phoneme mapping is Python-only).",
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/api/v1/quran/hifz/attempts/{attempt_id}/dispute",
+      "auth": "user",
+      "sidecar": "unset",
+      "body": {
+        "word_score_id": "<uuid>"
+      },
+      "expected_status": 200,
+      "expected": {
+        "disputed": true,
+        "settings.green_threshold": 0.65
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/quran/hifz/attempts/{attempt_id}/dispute",
+      "auth": "user",
+      "sidecar": "mock 200",
+      "body": {
+        "word_score_id": "<uuid>"
+      },
+      "expected_status": 200,
+      "expected": "the sidecar's body, unchanged; no native write"
+    }
+  ]
+}
