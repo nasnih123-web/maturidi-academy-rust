@@ -155,6 +155,48 @@ linked from `rust/MAP.md` and `README.md`.
   sustained concurrency) and a FastAPI-vs-Rust comparison report are
   delivered.
 
+### 14. Re-lock to the live original `main` + port the API deltas — before PR-4
+- **What:** the locked base (`scripts/locked-base.env`, Alembic head `f2a3b4c5d6e7`) is behind the live original `main` (PRs #195–#205 incl. the Quran children section, library permanent delete, and 4 migrations → head `0f64b32a1eae`). Work in progress on branch `port/sync-original-main`.
+- **Why it blocks:** a restore of the live DB lands at the live head, which `cutover.sh` and `release-migrate.sh` correctly refuse; and the Rust API would be missing live routes.
+- **Unblocks when:** the deltas are ported with tests, `locked-base.env` is moved to the new commit/tree/head by a new ADR, and `alembic` + `schema-migrated` pass on it.
+
+### 15. `cutover.sh` rejected every valid production storage config — this branch (ADR-169)
+- **What:** Step 1 required `STORAGE_PROVIDER=local` while the binary exits 1 on `local` in production (ADR-162): no config could pass both.
+- **Why it blocks:** the preflight could never say GO for a bootable deploy.
+- **Unblocks when:** the ADR-169 script change and its `wave9_pr1` `cutover_env_only_*` tests are merged with CI green. Move to "Closed" then.
+
+### 16. General HTTP CORS + security headers absent from the binary — PR-4 or a security PR
+- **What:** only `/ws/events` checks `CORS_ALLOW_ORIGINS`; there is no CORS layer, no security headers, no request IDs / access log for the HTTP routes (widget wildcard: #6).
+- **Why it blocks:** browser clients on other origins (web, CRM) cannot call the API cross-origin, and responses lack the original's hardening headers.
+- **Unblocks when:** a middleware matching the original's CORS + headers lands with tests, and a cross-origin call from the staging web origin succeeds.
+
+### 17. Production secret boot guard + trusted-proxy handling — branch `fix/security-hardening`
+- **What:** `JWT_SECRET` / `ENCRYPTION_KEY` default to `CHANGE_ME` and main does not refuse to boot on them; X-Forwarded-For trust (`TRUSTED_PROXIES` / `TRUSTED_PROXY_HOPS`) and brute-force keying are ported Python bugs.
+- **Why it blocks:** a deploy missing one variable would sign tokens with a public string; rate limits key on spoofable IPs.
+- **Unblocks when:** the security branch is merged with CI green and `cutover.sh` / `.env.example` agree with its boot checks.
+
+### 18. Data-integrity fixes — branch `fix/data-integrity`
+- **What:** non-transactional donation finalization and `raised_amount` race, Fernet padding mismatch with Python, blocking Argon2 on async threads, lossy realtime poller, fixed pool size (`DB_POOL_MAX`, `DB_POOL_ACQUIRE_TIMEOUT_SECS`, `REALTIME_POLL_OVERLAP_SECS`, `ARGON2_MAX_CONCURRENCY`).
+- **Why it blocks:** money and encrypted settings shared with the Python sidecar must be correct before real traffic.
+- **Unblocks when:** the branch is merged with CI green.
+
+### 19. TEST_SCHEMA vs migrated-schema drift — this branch (ADR-170)
+- **What:** every Rust test runs on hand-written `TEST_SCHEMA`; production runs on the Alembic schema. The `schema-migrated` CI job measures the difference (`schema-diff.py`) and runs every PG smoke on the migrated schema (`pg-smoke-migrated.sh`).
+- **Why it blocks:** each finding is a query that can fail only in production.
+- **Measured (first CI run, 2026-12-02, head `f2a3b4c5d6e7`):** 121 schema findings, all baselined in `scripts/schema-drift-baseline.txt` — 104 columns `jsonb` in TEST_SCHEMA but `json` when migrated (`json` has no equality operator, so any `=`/`DISTINCT`/`GROUP BY` on them would fail in production), 3 `int4` vs `int8` (`donations.amount`, `media_assets.size_bytes`, `sync_tombstones.version` — a Rust `i32` decode of a migrated `int8` fails), 2 `float4` vs `float8`, `users.date_of_birth` text vs `date`, 8 nullable-in-test but NOT NULL in production (`donations.gateway`, `.gateway_reference`, `.payment_intent_id`, `fatwa_sessions.locale`, `item_subtitles.updated_at`, `platform_settings.updated_at`, `user_video_progress.updated_at`, `verification_checks.input_excerpt`), 2 TEST_SCHEMA columns production lacks (`notification_preferences.created_at`, `permissions.created_at`), and `user_roles.created_at` NOT NULL with no default that TEST_SCHEMA does not have. PG smokes on the migrated schema (same run, CI 46884484112): 14 of 17 binaries fail, all baselined in `scripts/pg-smoke-migrated-baseline.txt`; `wave9_pr1/2/3` pass.
+- **CRITICAL — registration is broken on the real schema:** `POST /api/v1/auth/register` answers 500 on the migrated database because `routes_auth.rs` (register) inserts `notification_preferences.created_at`, which the original schema never had (model `NotificationPreference` and migration `bd898906c7e2` have no such column). 12 smokes fail at that call. Fix first: drop the column from the INSERT and from TEST_SCHEMA (a separate PR with a test on the migrated schema). `wave8` / `wave8_projects` fail in their own fixtures on `permissions.created_at` (test-side only).
+- **Unblocks when:** `scripts/schema-drift-baseline.txt` and `scripts/pg-smoke-migrated-baseline.txt` are both empty (every entry fixed in TEST_SCHEMA or in the Rust code) and `schema-migrated` becomes a required check.
+
+### 20. Railway config-as-code deprecated — PR-4 (ADR-172)
+- **What:** Railway stops reading `railway.toml` on 2027-01-01 and new services cannot opt in; the deploy is documented as manual dashboard settings in `RAILWAY.md`.
+- **Why it blocks:** a dashboard-only config can drift silently from the documented one.
+- **Unblocks when:** the staging project is created with exactly the `RAILWAY.md` §2/§6 settings (screenshots or a Railway IaC file reviewed against it).
+
+### 21. Sidecar `start.sh` migrates and seeds on every boot — PR-4 (ADR-171)
+- **What:** the original `apps/api/start.sh` runs `alembic upgrade head` and `python -m app.seed` before uvicorn on every boot.
+- **Why it blocks:** the schema would move implicitly from whatever sidecar image deploys, outside `release-migrate.sh`.
+- **Unblocks when:** the staging sidecar runs with the RAILWAY.md §6 start command override (uvicorn only), and its deploy log shows no alembic/seed run.
+
 ## Closed by PR-3 (recorded here so they are not re-raised)
 
 - **sqlx audit ignores (ADR-152 → ADR-157):** sqlx 0.9.1 +

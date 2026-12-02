@@ -23,6 +23,17 @@ on:
 # - `docker`: the first-ever build of the repo Dockerfile.
 # - `alembic`: the locked Python migrations actually upgrade a real
 #   Postgres, and the Rust binary's /ready answers against that schema.
+# - `schema-migrated` (NOT a required check, ADR-170): the explicit
+#   release migration (scripts/release-migrate.sh), the cutover
+#   preflight against the migrated DB, the TEST_SCHEMA vs migrated
+#   schema diff and the PG smokes on the migrated schema. It is not in
+#   branch protection because its baselines are the open blocker #19
+#   work list; it still fails honestly (no continue-on-error) so a NEW
+#   drift is visible on every run.
+#
+# The locked original-repo base (commit, tree, Alembic head) is read
+# from scripts/locked-base.env in every job that needs it (ADR-169) —
+# never hardcoded here.
 
 jobs:
   rust:
@@ -138,6 +149,35 @@ jobs:
           push: false
           load: true
           tags: maturidi-api-rs:ci
+      - name: Boot the image and probe /health on $PORT
+        # ADR-171: the image's own CMD (no override) must bind
+        # 0.0.0.0:$PORT. A non-default port proves PORT is read, not
+        # the 8000 default. APP_ENV=test: no DB needed for /health.
+        run: |
+          PORT=18123
+          docker run -d --name api-boot -e APP_ENV=test -e PORT=$PORT -p $PORT:$PORT maturidi-api-rs:ci
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:$PORT/health" -o health.json; then ok=1; break; fi
+            sleep 1
+          done
+          docker logs api-boot
+          docker rm -f api-boot
+          [ "$ok" = 1 ] || { echo "/health never answered on PORT=$PORT" >&2; exit 1; }
+          cat health.json
+          grep -q '"status"[[:space:]]*:[[:space:]]*"ok"' health.json
+      - name: APP_ENV=production with local storage must exit 1
+        # ADR-162 boot validation, proven on the real image: a
+        # production container on local disk refuses to start.
+        run: |
+          set +e
+          timeout 60 docker run --name api-local -e APP_ENV=production -e STORAGE_PROVIDER=local -e PORT=18124 maturidi-api-rs:ci > boot.log 2>&1
+          code=$?
+          set -e
+          docker rm -f api-local >/dev/null 2>&1 || true
+          cat boot.log
+          if [ "$code" != 1 ]; then echo "expected exit 1, got $code" >&2; exit 1; fi
+          grep -q "storage provider is local in production" boot.log
       - name: Install syft
         uses: anchore/sbom-action/download-syft@v0
       - name: Generate SBOM
@@ -149,13 +189,16 @@ jobs:
           path: sbom.spdx.json
 
   alembic:
-    # Locked-base migration check (ADR-151, ADR-155). Checks out the ORIGINAL
-    # repo at main and recreates the locked base by merging PR #193 + #194
-    # (read-only; the locked merge commit was never pushed, so it is proven
-    # by tree hash in scripts/alembic-check.sh), runs its Alembic migrations
-    # against a pgvector Postgres service, and proves the Rust binary's
-    # /ready against the migrated schema. Everything it asserts lives in
-    # scripts/alembic-check.sh so the same check runs locally.
+    # Locked-base migration check (ADR-151, ADR-155 as amended by
+    # ADR-169). The locked base is the original repo's own merge of
+    # PR #194 on main (LOCKED_COMMIT in scripts/locked-base.env), which
+    # exists on GitHub and has the same tree as the never-pushed local
+    # merge 5d1cb02 — so it is checked out directly by SHA, read-only.
+    # scripts/alembic-check.sh still proves it by TREE hash, runs its
+    # Alembic migrations against a pgvector Postgres service, and
+    # proves the Rust binary's /ready against the migrated schema.
+    # Everything it asserts lives in that script so the same check runs
+    # locally.
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -172,32 +215,25 @@ jobs:
           --health-timeout=5s
           --health-retries=10
     env:
-      LOCKED_TREE: 73422149c202d8b4e0a4a1c0bcc8dba3f79239f0
-      ALEMBIC_HEAD: f2a3b4c5d6e7
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/alembic_check
       RUST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/alembic_check
     steps:
       - uses: actions/checkout@v4
-      - name: Check out the original repo at main (read-only)
+      - name: Read the locked base (scripts/locked-base.env)
+        id: lb
+        shell: bash
+        run: |
+          set -euo pipefail
+          . scripts/locked-base.env
+          echo "commit=$LOCKED_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "LOCKED_TREE=$LOCKED_TREE" >> "$GITHUB_ENV"
+          echo "ALEMBIC_HEAD=$ALEMBIC_HEAD" >> "$GITHUB_ENV"
+      - name: Check out the original repo at LOCKED_COMMIT (read-only)
         uses: actions/checkout@v4
         with:
           repository: nasnih123-web/maturidi-academy
-          ref: 9154d17b9adb4f97a3ed0f956b69c1c133757a74
+          ref: ${{ steps.lb.outputs.commit }}
           path: original
-          fetch-depth: 0
-      - name: Recreate the locked base from PR #193 and #194 (read-only)
-        # The locked-base merge commit 5d1cb02 was created locally and never
-        # pushed to the original repo, so it cannot be checked out by SHA
-        # (ADR-155). Merging the same two PR heads onto the same main
-        # reproduces the locked base's content; scripts/alembic-check.sh
-        # proves it by tree hash. Nothing is pushed anywhere.
-        working-directory: original
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git fetch origin refs/pull/193/head:pr-193 refs/pull/194/head:pr-194
-          git merge --no-ff pr-193 -m "Merge PR #193 (recreate locked base)"
-          git merge --no-ff pr-194 -m "Merge PR #194 (recreate locked base)"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
@@ -206,3 +242,142 @@ jobs:
           toolchain: "1.100.0"
       - name: Alembic check
         run: bash scripts/alembic-check.sh
+
+  schema-migrated:
+    # NOT a required check (ADR-170, blocker #19). The production
+    # schema is the one the ORIGINAL repo's Alembic history creates; the
+    # Rust tests run on the hand-written TEST_SCHEMA. This job migrates
+    # a fresh pgvector Postgres exactly the way a release does
+    # (scripts/release-migrate.sh, ADR-171), runs the cutover preflight
+    # against it, diffs TEST_SCHEMA against it (scripts/schema-diff.py)
+    # and runs every PG smoke on it (scripts/pg-smoke-migrated.sh).
+    # Known drift is baselined in scripts/schema-drift-baseline.txt and
+    # scripts/pg-smoke-migrated-baseline.txt; anything new fails the
+    # job. No continue-on-error: it fails honestly, it is only left out
+    # of branch protection until blocker #19 is closed.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: migrated
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        # Host port 6380, NOT 6379 (ADR-154): pg-smoke-migrated.sh runs
+        # `cargo test`, whose Config::default() redis_url is
+        # localhost:6379 — a live Redis there makes every binary share
+        # the auth rate-limit counter and the suite 429s itself. Only
+        # cutover.sh is pointed at 6380.
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      MIGRATED_URL: postgres://postgres:postgres@127.0.0.1:5432/migrated
+      ARTIFACTS: ${{ github.workspace }}/schema-migrated-artifacts
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the locked base (scripts/locked-base.env)
+        id: lb
+        run: |
+          set -euo pipefail
+          . scripts/locked-base.env
+          echo "commit=$LOCKED_COMMIT" >> "$GITHUB_OUTPUT"
+          mkdir -p "$ARTIFACTS"
+      - name: Check out the original repo at LOCKED_COMMIT (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: nasnih123-web/maturidi-academy
+          ref: ${{ steps.lb.outputs.commit }}
+          path: original
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+      - name: Release migration (scripts/release-migrate.sh)
+        env:
+          CUTOVER_ACK_NEW_PROJECT: "yes"
+          DATABASE_URL: ${{ env.MIGRATED_URL }}
+          ORIGINAL_DIR: ${{ github.workspace }}/original
+          PYTHON: python3
+        run: bash scripts/release-migrate.sh 2>&1 | tee "$ARTIFACTS/release-migrate.log"
+      - name: Cutover preflight (--env-only, then against the migrated DB)
+        # Exit 0 (GO) and 2 (DEGRADED: no sidecar/providers exist in
+        # CI) are both accepted; 1 (NO-GO) fails the job. Fake but
+        # well-formed production values only — --env-only contacts
+        # nothing, and the full run contacts only Postgres, Redis and
+        # public provider probes (RUST_API_URL unset: Step 7 skipped).
+        env:
+          CUTOVER_ACK_NEW_PROJECT: "yes"
+          APP_ENV: production
+          APP_BASE_URL: https://maturidi-rust-ci.example.org
+          DATABASE_URL: ${{ env.MIGRATED_URL }}
+          REDIS_URL: redis://127.0.0.1:6380/0
+          JWT_SECRET: ci-jwt-secret-0123456789abcdef0123456789abcdef
+          ENCRYPTION_KEY: ci-enc-key-0123456789abcdef0123456789abcdef
+          STORAGE_SIGNING_SECRET: ci-signing-0123456789abcdef0123456789abcdef
+          STORAGE_PROVIDER: s3
+          S3_ENDPOINT: https://acct.r2.cloudflarestorage.com
+          S3_ENDPOINT_PUBLIC: https://acct.r2.cloudflarestorage.com
+          S3_ACCESS_KEY: ci-access-key-0123456789
+          S3_SECRET_KEY: ci-secret-key-0123456789abcdef0123456789ab
+          S3_BUCKET: maturidi-media-ci
+          S3_REGION: auto
+          CORS_ALLOW_ORIGINS: https://web.example.org
+          CAPTCHA_ENABLED: "false"
+        run: |
+          # The step shell is `bash -e`: turn -e off so the exit code of
+          # cutover.sh is captured and judged below, not fatal on 2.
+          set +e
+          set -uo pipefail
+          run_cutover() {
+            local name="$1"; shift
+            bash scripts/cutover.sh "$@" > "$ARTIFACTS/$name.log" 2>&1
+            local code=$?
+            cat "$ARTIFACTS/$name.log"
+            echo "cutover.sh $* -> exit $code"
+            case "$code" in
+              0|2) return 0 ;;
+              *) echo "cutover.sh $* returned NO-GO ($code)" >&2; return 1 ;;
+            esac
+          }
+          run_cutover cutover-env-only --env-only || exit 1
+          run_cutover cutover-full || exit 1
+      - name: TEST_SCHEMA vs migrated schema (scripts/schema-diff.py)
+        # Before the PG smokes: those truncate the migrated tables.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/diff-venv"
+          "$RUNNER_TEMP/diff-venv/bin/pip" install -q asyncpg
+          "$RUNNER_TEMP/diff-venv/bin/python" scripts/schema-diff.py \
+            --migrated-url "$MIGRATED_URL" \
+            --scratch-db test_schema_ref \
+            --report "$ARTIFACTS/schema-diff.txt"
+      - name: PG smokes on the migrated schema (scripts/pg-smoke-migrated.sh)
+        env:
+          WAVE2_PG_URL: ${{ env.MIGRATED_URL }}
+          PG_SMOKE_LOG_DIR: ${{ env.ARTIFACTS }}/pg-smoke-migrated
+        run: bash scripts/pg-smoke-migrated.sh
+      - name: Upload schema-migrated artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: schema-migrated
+          path: ${{ env.ARTIFACTS }}
+          if-no-files-found: warn

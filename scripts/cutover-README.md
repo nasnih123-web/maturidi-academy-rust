@@ -12,6 +12,14 @@
 > ارجاع می‌دهند (ADR-134)، و `/ws/events`، `/metrics` و `/api/v1/health`
 > روی باینری راست بومی‌اند (ADR-135/136/137). ارجاع‌های قدیمی به
 > `ORIGIN_URL` و «روت‌های proxied» حذف شده‌اند.
+>
+> **بازبینی chore/cutover-and-schema (ADR-169/170/171/172):** ذخیره‌سازی در
+> production فقط S3-سازگار است و اسکریپت همان اعتبارسنجی بوتِ باینری را آینه
+> می‌کند (ADR-162/169)؛ ایمیل/پیامک واقعی‌اند (ADR-158)؛ commit/tree/head پایهٔ
+> قفل‌شده فقط در `scripts/locked-base.env` است؛ مایگریشن فقط با
+> `scripts/release-migrate.sh` (ADR-171)؛ تنظیمات Railway دستی در داشبورد، چون
+> config-as-code منسوخ شده (`RAILWAY.md`، ADR-172). فهرست کامل متغیرها:
+> `.env.example`. **هرجا این سند با `RAILWAY.md` فرق دارد، `RAILWAY.md` درست است.**
 
 ## ۰. این دو فایل چه هستند
 
@@ -82,9 +90,9 @@ bash scripts/cutover.sh --env-file /path/to/new-project.env
 1. **ساخت پروژهٔ جدید در Railway** — از ریپوی `nasnih123-web/maturidi-academy-rust`، شاخهٔ `main`. پروژهٔ زنده را باز نکنید و چیزی در آن تغییر ندهید.
 2. **Postgres + Redis** — دو سرویس دادهٔ جدید در همان پروژهٔ جدید.
    - ⚠️ **بازِ تأییدنشده:** اسکیما به اکستنشن‌های `vector` و `pg_trgm` نیاز دارد (migration ‏`e2b3c4d5f6a7`). در compose اصلی از ایمیج `pgvector/pgvector:pg16` استفاده می‌شود؛ اینکه پلاگین Postgres خودِ Railway این اکستنشن‌ها را بدهد یا نه، از روی کد **تأیید نشده** و باید موقع ساخت سرویس آزمایش شود (`CREATE EXTENSION IF NOT EXISTS vector;` — اگر نشد، Postgres خارجی با pgvector لازم است). اسکریپت این دو اکستنشن را چک می‌کند و نبودشان NO-GO است.
-3. **اسکیما (§۴)** — ‏`alembic upgrade head` روی DB جدید، یا ری‌استور بک‌آپ.
-4. **Seed (فقط برای DB خالی، §۴)** — ساخت ادمین اول با seed پایتون.
-5. **سایدکار Python + ورکرها (§۶)** — API پایتون (تصویر `apps/api`) و شش ورکر ARQ.
+3. **اسکیما (§۴)** — فقط با `scripts/release-migrate.sh` روی DB جدید (ADR-171)، یا ری‌استور بک‌آپ.
+4. **Seed (فقط برای DB خالی، §۴)** — ساخت ادمین اول با `python -m app.seed` پایتون، **یک بار** (`RAILWAY.md` §۵).
+5. **سایدکار Python + ورکرها (§۶)** — API پایتون (تصویر `apps/api`) با start command بازنویسی‌شده **بدون** alembic/seed (`RAILWAY.md` §۶) و شش ورکر ARQ.
 6. **سرویس Rust API (§۳)** — بعد از اینکه DB و سایدکارها بالا آمدند.
 7. **`cutover.sh` بدون `--dry-run`** — باید `GO` یا `DEGRADED` بدهد؛ `NO-GO` یعنی هنوز ترافیک نفرستید.
 8. **چک‌لیست تأیید (§۷)** — ‏`/health` و `/ready` و smoke روت‌ها.
@@ -92,11 +100,11 @@ bash scripts/cutover.sh --env-file /path/to/new-project.env
 
 ## ۳. سرویس Rust API
 
-> **وضعیت صریح (PR-1):** فایل‌های `Dockerfile` و `railway.toml` در ریشهٔ این
-> ریپو **موجود‌اند** اما **هرگز جایی ساخته نشده‌اند** (حتی `docker build`
-> محلی هم روی آن‌ها اجرا نشده). اولین بیلد Railway اولین آزمایهٔ واقعی
-> آن‌هاست — PR-2 دقیقاً همین را بررسی می‌کند. **هیچ‌چیز** در این بخش را
-> به‌عنوان «کار می‌کند» نخوانید.
+> **وضعیت (به‌روز):** `Dockerfile` در CI ساخته، بوت و پروب می‌شود (job ‏`docker`:
+> ‏`/health` روی `$PORT`، و خروج ۱ با `APP_ENV=production` + storage لوکال —
+> ADR-150/171). روی Railway هنوز ساخته نشده (blocker #11). `railway.toml` برای
+> سرویس جدید **خوانده نمی‌شود** (config-as-code منسوخ؛ ADR-172) — تنظیمات
+> مرجع جدول `RAILWAY.md` §۲ است. متن پایین تاریخچهٔ PR-1 است.
 
 **`Dockerfile` (وضعیت فعلی، بررسی‌شده در PR-1):**
 
@@ -114,13 +122,13 @@ bash scripts/cutover.sh --env-file /path/to/new-project.env
 - **نکتهٔ مهم:** بیلد Dockerfile هیچ مایگریشنی اجرا نمی‌کند و هیچ seedای
   نمی‌زند (برخلاف `start.sh` اصل، که `alembic upgrade head` و seed را
   تحمل‌پذیر اجرا می‌کرد) — مایگریشن DB با `alembic upgrade head` جداگانه
-  روی DB جدید انجام می‌شود (§۴)؛ برای بذر اولیه (`seed`) هنوز تصمیمی
-  گرفته نشده است.
+  روی DB جدید انجام می‌شود (§۴)؛ بذر اولیه یک بار با `python -m app.seed`
+  اصل (`RAILWAY.md` §۵).
 
 **`railway.toml` (وضعیت فعلی، بررسی‌شده در PR-1):**
 
 - `builder = "DOCKERFILE"` با `dockerfilePath = "Dockerfile"`؛
-  `startCommand = "./maturidi-api-rs"`؛ `healthcheckPath = "/health"` با
+  `startCommand = "./maturidi-api-rs"`؛ `healthcheckPath = "/ready"` (تا PR-1 ‏`/health` بود؛ ADR-171) با
   `healthcheckTimeout = 300`؛ `restartPolicyType = "ON_FAILURE"` با
   `restartPolicyMaxRetries = 10`.
 - این مقادیر آینهٔ `apps/api/railway.toml` اصل‌اند (startCommand اصل
@@ -134,10 +142,10 @@ bash scripts/cutover.sh --env-file /path/to/new-project.env
 
 **سرویس‌های لازم (تصویر Python برای سایدکار و ورکرها):**
 
-- `api` (باینری Rust) — ورودی: `PORT` (پیش‌فرض `8000`)؛ باید `healthcheckPath` را روی `/health` بگذارد؛ `restartPolicyType = "ON_FAILURE"` با `restartPolicyMaxRetries = 10`.
+- `api` (باینری Rust) — ورودی: `PORT` (پیش‌فرض `8000`)؛ healthcheck در داشبورد روی **`/ready`** (ADR-171)؛ `restartPolicyType = "ON_FAILURE"` با `restartPolicyMaxRetries = 10`.
 - `postgres` — جداگانه (نه `DATABASE_URL` زنده)؛ بعد از ساخت، مایگریشن (§۴) روی آن اجرا شود.
 - `redis` — جداگانه؛ بدون آن rate-limit احراز هویت بسته می‌شود.
-- `sidecar` — تصویر `apps/api` اصل (همان Dockerfile اصل)؛ نام سرویس و `PORT` جدا؛ با همان متغیرهای سرویس `api` (§۵)؛ متغیر `SIDECAR_URL` روی سرویس `api` باید به URL داخلی این سرویس اشاره کند، نه به `api.matoridi.ir`.
+- `sidecar` — تصویر `apps/api` اصل (همان Dockerfile اصل)؛ start command دستی **فقط uvicorn، بدون alembic و seed** (`RAILWAY.md` §۶)؛ نام سرویس و `PORT` جدا؛ با همان متغیرهای سرویس `api` (§۵)؛ متغیر `SIDECAR_URL` روی سرویس `api` باید به URL داخلی این سرویس اشاره کند، نه به `api.matoridi.ir`.
 - `worker-critical` ،`worker-ai` ،`worker-media` ،`worker-telegram` ،`worker-notifications` ،`worker-analytics` — هرکدام از تصویر `apps/api` اصل با همان متغیرها (به §۶ نگاه کنید).
 
 **چیزهایی که از روی کد قطعی است:**
@@ -147,7 +155,7 @@ bash scripts/cutover.sh --env-file /path/to/new-project.env
 - هلث‌چک: `GET /health` (همیشه 200 اگر پروسه زنده است)؛ آمادگی واقعی `GET /ready` است (DB را با `SELECT 1` پروب می‌کند؛ Redis فقط گزارش می‌شود و readiness را خراب نمی‌کند).
 - داده‌های قرآن با `include_str!` **داخل باینری** کامپایل می‌شوند؛ بعد از هر تغییر داده باید rebuild شود.
 
-- **Volume برای فایل‌ها:** ‏`STORAGE_PROVIDER` فقط `local` است (ADR-015) و فایل‌ها زیر `STORAGE_LOCAL_DIR` (پیش‌فرض `./storage`) روی دیسک می‌روند. روی Railway به آن مسیر یک **Volume** وصل کنید؛ وگرنه با هر redeploy فایل‌ها می‌پرند. (سابقه: در مهاجرت قبلی، بایتِ ۴ رسیدِ دستی مهاجرت نکرد چون storage لوکال بود — DB به‌تنهایی فایل‌ها را نمی‌آورد.)
+- **فایل‌ها: S3، نه Volume (ADR-162):** در production ‏`STORAGE_PROVIDER` باید `s3` (یا `minio`) باشد؛ با `local` باینری در بوت با کد ۱ خارج می‌شود و `cutover.sh` هم NO-GO می‌دهد (ADR-169). Volume لازم نیست. (سابقه: در مهاجرت قبلی، بایتِ ۴ رسیدِ دستی مهاجرت نکرد چون storage لوکال بود.) انتقال فایل‌های موجود به باکت: blocker #4.
 - **Replica:** فعلاً **۱ replica**. چند replica یعنی چند حافظهٔ quota/کشِ جدا (quota دقیقه‌ای، کش ayah-of-day، و limiter purge داخل پروسه‌اند) — مثل Python بدون Redis.
 - **CORS ویجت:** وایلدکارد `Access-Control-Allow-Origin: *` روی `/api/v1/widgets/*` در باینری راست **پیاده نشده** و مال لایهٔ deploy (reverse proxy) است (ADR-121). تا وقتی لایهٔ جلو آن را ندهد، امبدهای cross-origin در مرورگر بلاک می‌شوند، حتی اگر endpoint جواب بدهد. پیکربندیِ تأییدشده‌ای برای این لایه در این ریپو نیست — بازِ تأییدنشده.
 
@@ -162,11 +170,11 @@ bash scripts/cutover.sh --env-file /path/to/new-project.env
 
 | | A) خالی + alembic + seed | B) ری‌استور بک‌آپِ DB زنده |
 |---|---|---|
-| دستور | از checkout ریپوی **اصلی** روی شاخهٔ `rust-base` (شامل PRهای #193 و #194)، با `DATABASE_URL` اشاره به DB **جدید**: `alembic upgrade head` — این دستور دقیقاً در `docs/ops/railway-deployment.md` ریپوی اصلی مستند است (یا از `railway run --service api alembic upgrade head`) | بک‌آپِ DB زنده را روی DB جدید ری‌استور کنید (روش ری‌استور به ابزار بک‌آپ شما بستگی دارد؛ در این سند دستور آن نیست) |
-| Head مورد انتظار | `f2a3b4c5d6e7` — ۵۰ revision، روی checkout موجود تأیید شده (۲۰۲۶-۱۱-۲۲). اسکریپت دقیقاً همین مقدار را در جدول `alembic_version` چک می‌کند. اگر base جلو رفت، اول `alembic heads` را دوباره چک کنید. | بعد از ری‌استور هم `alembic_version` باید همان head باشد؛ اسکریپت چک می‌کند |
+| دستور | از checkout ریپوی **اصلی** روی `LOCKED_COMMIT` (‏`scripts/locked-base.env`)، با `DATABASE_URL` اشاره به DB **جدید**: `CUTOVER_ACK_NEW_PROJECT=yes ORIGINAL_DIR=<checkout> bash scripts/release-migrate.sh` (ADR-171). هرگز `alembic upgrade head` در بوت سرویس یا pre-deploy | بک‌آپِ DB زنده را روی DB جدید ری‌استور کنید (روش ری‌استور به ابزار بک‌آپ شما بستگی دارد؛ در این سند دستور آن نیست) |
+| Head مورد انتظار | `ALEMBIC_HEAD` در `scripts/locked-base.env` (اکنون `f2a3b4c5d6e7`، ۵۰ revision). اسکریپت همین مقدار را از همان فایل می‌خواند (ADR-169). | DB زنده روی head زنده (`0f64b32a1eae`) است، نه head قفل‌شده — اول re-lock لازم است (blocker #14)؛ هرگز downgrade نکنید |
 | داده | خالی؛ ادمین اول با seed ساخته می‌شود (پایین) | همهٔ کاربران/محتواها/تنظیمات زنده کپی می‌شوند |
 | Secretها | می‌توانید secretهای تازه بسازید | **باید** همان `JWT_SECRET` و `ENCRYPTION_KEY` (+ `ENCRYPTION_KEY_VERSION` / `ENCRYPTION_KEYS`) و `STORAGE_SIGNING_SECRET` زنده را کپی کنید؛ وگرنه sessionها و تنظیماتِ رمزنگاری‌شدهٔ موجود خوانده نمی‌شوند |
-| فایل‌ها | — | ⚠️ فایل‌های `./storage` (رسیدها، آواتارها، مدیای کتابخانه، PDF گواهی‌ها) با ری‌استور DB **نمی‌آیند**؛ جداگانه باید کپی شوند (و روی Volume بنشینند، §۳) |
+| فایل‌ها | — | ⚠️ فایل‌های `./storage` (رسیدها، آواتارها، مدیای کتابخانه، PDF گواهی‌ها) با ری‌استور DB **نمی‌آیند**؛ جداگانه باید به باکت S3 منتقل شوند (blocker #4) |
 
 **Seed (فقط راه A):** از ریپوی اصلی، با `DATABASE_URL` جدید:
 
@@ -174,7 +182,9 @@ bash scripts/cutover.sh --env-file /path/to/new-project.env
 ADMIN_EMAIL="<...>" ADMIN_PASSWORD="<...>" python -m app.seed
 ```
 
-(‏`ADMIN_PHONE` هم به‌جای ایمیل قبول است؛ `apps/api/app/seed.py`.) این seed فقط
+(‏`ADMIN_PHONE` هم به‌جای ایمیل قبول است؛ `apps/api/app/seed.py`.) **فقط یک بار**، بعد از
+`release-migrate.sh`، با همان `JWT_SECRET`/`ENCRYPTION_KEY`/`STORAGE_SIGNING_SECRET`
+سرویس‌ها (seed تنظیمات رمزنگاری‌شده می‌نویسد)؛ جزو هیچ deployای نیست (`RAILWAY.md` §۵). این seed فقط
 تنظیمات پیش‌فرض پلتفرم و ادمین اول را می‌سازد؛ ساخت ادمین در باینری راست
 دستور جدایی ندارد.
 
@@ -211,8 +221,8 @@ placeholder» و «≥ ۳۲ کاراکتر یا کوتاه‌تر».
 | `SIDECAR_URL` | ندارد (اختیاری؛ بدون آن ۸ مسیر سایدکار 503 می‌دهند) | **جدید** — URL سرویس سایدکار Python جدید؛ هرگز API زنده. وقتی ست نیست، ۸ مسیر سایدکار 503 صادقانه با کد مخصوص همان مسیر می‌دهند (ADR-134) | خیر |
 | `RUST_API_URL` | ندارد (اختیاری) | URL باینری راستِ در حال اجرا برای پروب زنده در گام ۷ اسکریپت؛ وقتی ست نیست، گام ۷ رد می‌شود (info) | خیر |
 | `PORT` | `8000` | Railway تزریق می‌کند | خیر |
-| `STORAGE_PROVIDER` | `local` | `local` (تنها مقدار ممکن — ADR-015؛ غیر آن 503 می‌دهد) | خیر |
-| `STORAGE_LOCAL_DIR` | `./storage` | مسیر Volume روی سرویس راست (§۳) | خیر |
+| `STORAGE_PROVIDER` | `local` | **`s3`** (یا `minio`) — با `local` در production باینری خارج می‌شود (ADR-162) | خیر |
+| `S3_ENDPOINT` / `S3_ENDPOINT_PUBLIC` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` / `S3_BUCKET` / `S3_REGION` | `http://localhost:9000` / خالی / `minioadmin` ×۲ / `maturidi-media` / `us-east-1` | باکت جدید؛ endpointها عمومی، کلید دسترسی ≥ ۱۶ و secret ≥ ۳۲ کاراکتر (`storage.rs` ‏`validate_storage_config`) | کلیدها بله |
 
 ### ۵.۲ مشروط
 
@@ -223,7 +233,13 @@ placeholder» و «≥ ۳۲ کاراکتر یا کوتاه‌تر».
 | `BUILDS_SERVICE_TOKEN` | خالی | فقط برای احراز هویت callback سرویس بیلد (`POST /admin/builds/releases`)؛ بدون آن فقط مسیر کاربرِ مجاز کار می‌کند. خوانده‌شده در `routes_admin.rs`. |
 | `S3_ENDPOINT_PUBLIC` / `BUILDS_S3_*` | خالی | فقط برای اعتبارسنجی host در `download_url` انتشارها (ADR-088: ردیف‌های `artifact_key` در راست presign نمی‌شوند). خوانده‌شده در `routes_admin.rs`. |
 | `CLAMAV_ALLOW_INSECURE_DEV_BYPASS` | `false` | در کات‌اور production باید `false`/خالی بماند. آپلودها از گیت ADR-051 (بلاک‌لیست SHA-256 + EICAR + بازبینی دستی) می‌گذرند؛ ClamAV برنگشته است. |
-| `TRUSTED_PROXIES` | خالی | فقط IPهای پروکسی مورداعتماد (کاما-جدا) که `X-Forwarded-For`شان پذیرفته می‌شود. |
+| `TRUSTED_PROXIES` | خالی | فقط IPها/CIDRهای پروکسی مورداعتماد (کاما-جدا) که `X-Forwarded-For`شان پذیرفته می‌شود. |
+| `TRUSTED_PROXY_HOPS` | `0` | (شاخهٔ fix/security-hardening) تعداد hopهای مورداعتماد از راستِ XFF. |
+| `DB_POOL_MAX` (‏fallback ‏`DB_POOL_SIZE`) / `DB_POOL_ACQUIRE_TIMEOUT_SECS` | `20` / `10` | (شاخهٔ fix/data-integrity) اندازهٔ pool و مهلت گرفتن اتصال. |
+| `REALTIME_POLL_OVERLAP_SECS` | `30` | (شاخهٔ fix/data-integrity) پنجرهٔ بازخوانی poller رویدادها. |
+| `ARGON2_MAX_CONCURRENCY` | تعداد CPU | (شاخهٔ fix/data-integrity) سقف هش‌های همزمان Argon2. |
+| `RESEND_API_KEY` یا `SMTP_*`، ‏`SMS_PROVIDER`/`SMS_API_KEY`/`SMS_SENDER` | خالی | ارسال واقعی (ADR-158)؛ نبودشان = شکست صادقانه و DEGRADED در اسکریپت، نه استاب. |
+| `SIDECAR_TIMEOUT_SECS`، ‏`WS_HEARTBEAT_*`، ‏`DISPATCHER_POLL_INTERVAL`، ‏`FASTER_WHISPER_MODEL`، ‏`RUST_LOG` | `0`، ‏`25`/`60`، ‏`1.0`، خالی، `info` | تنظیم اختیاری؛ فهرست کامل: `.env.example`. |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `15` | همان مقدار زنده. |
 | `NISAB_PRICE_URL` | ندارد | override اختیاری URL قیمت نصاب (خوانده‌شده در `routes_calculators.rs` و `routes_widgets.rs`). |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` | ندارد | پروکسی خروجی برای کلاینت‌های Quran provider و timing (‏`quran_providers.rs`، ‏`routes_quran.rs`). فقط در صورت نیاز. |
@@ -232,12 +248,12 @@ placeholder» و «≥ ۳۲ کاراکتر یا کوتاه‌تر».
 
 | متغیر | واقعیت در باینری راست |
 |---|---|
-| `RESEND_API_KEY`، ‏`SMTP_HOST/PORT/USER/PASSWORD/FROM` | **ایمیل از باینری راست ارسال نمی‌شود.** ‏`mail.rs` استاب است (ADR-015): ‏`send_email`/`send_sms` فقط لاگ می‌کنند و موفق برمی‌گردند. توکن تأیید ایمیل/ریست پسورد ذخیره می‌شود و فلو ادامه پیدا می‌کند، ولی ایمیلی نمی‌رسد. اگر این متغیرها را بگذارید، صفحهٔ وضعیت اتصال‌ها (`/admin/connections/status`) آن‌ها را «پیکربندی‌شده» نشان می‌دهد (`routes_admin.rs:3019`) — اما این یعنی «تنظیم هست»، نه «ایمیل می‌رسد». **این بزرگ‌ترین شکافِ شناخته‌شدهٔ کات‌اور است** و قبل از ترافیک واقعی باید تصمیم گرفته شود: یا mailer پورت شود، یا ارسال ایمیل به ورکر Python سپرده شود (تصمیمی که از روی کد تأیید نشده). |
-| `SMS_PROVIDER` / `SMS_API_KEY` | مثل ایمیل: فقط در گزارش وضعیت اتصال خوانده می‌شود؛ پیامک واقعی از راست ارسال نمی‌شود. |
+| (تاریخچه) `RESEND_*`، ‏`SMTP_*`، ‏`SMS_*` | از PR-3 **خوانده می‌شوند** و ارسال واقعی است (ADR-158) — به §۵.۲ منتقل شد. |
 | `SENTRY_DSN`، ‏`OTEL_EXPORTER_OTLP_ENDPOINT`، ‏`LOG_FORMAT` | در کد راست هیچ خواندنی ندارند — تله‌متری/لاگ ساخت‌یافته در باینری نیست. |
 | `CORS_ALLOW_ORIGINS` | **خوانده می‌شود — اما فقط برای چک Origin وب‌سوکت** ‏`GET /ws/events` (‏`lib.rs` ‏`Config::from_env` + ‏`routes_lift.rs` ‏`origin_allowed`؛ پیش‌فرض خالی). وایلدکارد `Access-Control-Allow-Origin: *` ویجت همچنان مال لایهٔ deploy است (§۳، ADR-121). |
-| `S3_ENDPOINT` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` / `S3_BUCKET` / `S3_REGION` | خوانده نمی‌شوند (فقط `S3_ENDPOINT_PUBLIC` خوانده می‌شود، §۵.۲). باینری راست S3/MinIO ندارد (ADR-015). |
-| `CLAMAV_HOST` / `CLAMAV_PORT` | خوانده نمی‌شوند؛ ClamAV برنگشته است (ADR-050/051). |
+| (تاریخچه) `S3_*` | از PR-3 **خوانده می‌شوند** (ADR-162) — به §۵.۱ منتقل شد. |
+| `CLAMAV_HOST` / `CLAMAV_PORT` / `CLAMAV_ALLOW_INSECURE_DEV_BYPASS` | خوانده نمی‌شوند؛ ClamAV برنگشته است (ADR-050/051) و فلگ bypass حذف شده (ADR-164). |
+| `PG_SMOKE_SCHEMA` | فقط در بیلد debug و فقط برای job ‏`schema-migrated` در CI (ADR-170)؛ در باینری release وجود ندارد. |
 
 ## ۶. سایدکارها و ترتیب بالا آمدن
 
@@ -247,7 +263,7 @@ placeholder» و «≥ ۳۲ کاراکتر یا کوتاه‌تر».
 
 | سرویس | Start (از فایل‌های `railway.worker-*.toml`) | چه کار می‌کند |
 |---|---|---|
-| `api` (سایدکار Python) | `sh start.sh` — اول `alembic upgrade head`، بعد seed، بعد uvicorn روی `$PORT`؛ ورکر media هم اگر `MEDIA_WORKER != off` در پس‌زمینه می‌چرخد | فقط ۸ مسیر قرارداد سایدکار (ADR-134) + **dispatcher** (داخل lifespan همین پروسه) |
+| `api` (سایدکار Python) | **روی پروژهٔ جدید `sh start.sh` نه** (که در هر بوت alembic و seed اجرا می‌کند — blocker #21)؛ start command دستی: `sh -c 'exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --timeout-graceful-shutdown 30'` (`RAILWAY.md` §۶) | فقط ۸ مسیر قرارداد سایدکار (ADR-134) + **dispatcher** (داخل lifespan همین پروسه) |
 | `worker-critical` | `python -m app.worker critical` | صف critical |
 | `worker-ai` | `python -m app.worker ai` | ingest و reindex (‏`ingestion_runs`) |
 | `worker-media` | `python -m app.worker media` | زیرنویس/ترنسکریپت/OCR (‏faster-whisper + ffmpeg + tesseract) |
@@ -344,7 +360,7 @@ curl -s $API/api/v1/widgets/ayah-of-day            # نیاز به X-API-Key ی�
 - **برگشت‌ناپذیر / نیازمند توجه:**
   - DB جدید و DB زنده **دو DB جدا** هستند. داده‌ای که بعد از کات‌اور روی DB جدید ساخته شد، روی DB زنده **وجود ندارد** و خودبه‌خود برنمی‌گردد. Rollback یعنی «ترافیک به زنده برمی‌گردد»؛ یعنی کاربرانِ جدیدِ ثبت‌شده روی سرویس جدید و محتوای جدید، فقط روی DB جدید می‌مانند تا وقتی جداگانه migrate شوند (برای آن برنامه‌ای در این سند نیست).
   - پرداخت‌های نهایی‌شده از درگاه (ZarinPal/IDPay) پولِ واقعی‌اند؛ برگشت ترافیک، پول را برنمی‌گرداند.
-  - ایمیل/پیامکی که فرستاده **نشده** (استاب ADR-015) قابل «پس‌گرفتن» نیست، ولی کاربری که منتظر ایمیل تأیید مانده، بعد از rollback هم ایمیلش را از سرویس زنده می‌گیرد، چون فلو از اول با همان توکنِ ذخیره‌شده ادامه پیدا می‌کند.
+  - ایمیل/پیامکی که فرستاده شده (ADR-158) قابل «پس‌گرفتن» نیست؛ ولی کاربری که منتظر ایمیل تأیید مانده، بعد از rollback هم ایمیلش را از سرویس زنده می‌گیرد، چون فلو از اول با همان توکنِ ذخیره‌شده ادامه پیدا می‌کند.
   - سه انحرافِ عمدیِ راست که در rollback به چشم می‌آید: (۱) embeddingهای ساخته‌شده با hash (‏`embedding_vec` همیشه NULL — ADR-019)؛ جستجوی pgvector (Backend A) در Python ممکن است ردیف‌های ساخته‌شده با راست را نبیند تا reindex شوند. (۲) شمارش گیرندگان broadcast با `DISTINCT` درست است، ولی Python همان کاربرِ چندنقشه را دوبار می‌شمرد (ADR-091) — عددها فرق می‌کنند. (۳) خوانده‌شدنِ اعلانِ سوشال در راست **ذخیره** می‌شود، ولی در Python گم می‌شود (ADR-108) — ‏`unread-count` بعد از rollback دوباره بالا می‌رود.
   - Quotaهای دقیقه‌ای/روزانه و کش ayah-of-day داخل پروسه‌اند و با restart/replica عوض می‌شوند (در هر دو stack همین‌طور است).
   - گواهی‌ها/زیرنویس‌ها/ingestهایی که در حالت `pending`/`queued` مانده‌اند، بعد از rollback هم در همان حالت می‌مانند تا ورکر Python آن‌ها را بردارد — گم نمی‌شوند.
@@ -354,13 +370,13 @@ curl -s $API/api/v1/widgets/ayah-of-day            # نیاز به X-API-Key ی�
 این‌ها حدس نیستند — دقیقاً جاهایی‌اند که کد جوابشان را نمی‌دهد و قبل از کات‌اور
 باید جداگانه بررسی شوند:
 
-1. **Dockerfile / railway.toml هرگز ساخته نشده‌اند** (§۳) — اولین بیلد Railway اولین آزمایهٔ آن‌هاست (PR-2).
+1. **Dockerfile روی Railway هرگز ساخته نشده** (§۳) — در CI ساخته/بوت/پروب می‌شود؛ `railway.toml` برای سرویس جدید خوانده نمی‌شود (ADR-172).
 2. **اکستنشن‌های `vector` و `pg_trgm` روی Postgres پلاگین Railway** (§۲) — تأییدنشده؛ ممکن است Postgres خارجی لازم شود.
-3. **ایمیل/پیامک** (§۵.۳) — هیچ مسیرِ تأییدشده‌ای برای رساندن ایمیل تأیید/ریست در استقرار راست نیست؛ تصمیم لازم است.
+3. **ایمیل/پیامک** — ارسال واقعی پیاده شده (ADR-158)؛ تست تحویل با کلید زنده هنوز مانده (blocker #1).
 4. **CORS ویجت در لایهٔ deploy** (ADR-121، §۳) — پیکربندیِ تأییدشده‌ای نیست.
 5. **‏`/ws/events` از پشت باینری راست** (ADR-135) — بومی است و مستقیم تست می‌شود؛ رفتارش از پشت reverse proxy هنوز جداگانه تست نشده است.
-6. **Head دقیق alembic در لحظهٔ کات‌اور** — ‏`f2a3b4c5d6e7` روی checkout موجود تأیید شد؛ اگر base جلو رفت، `alembic heads` را دوباره بگیرید.
+6. **Head دقیق alembic در لحظهٔ کات‌اور** — از `scripts/locked-base.env` (اکنون `f2a3b4c5d6e7`)؛ main زندهٔ اصل روی `0f64b32a1eae` است (blocker #14). انحراف TEST_SCHEMA از اسکیمای مایگریت‌شده: blocker #19.
 7. **دستورهای Railway CLI** — به‌جز `railway run --service api alembic upgrade head` که در `docs/ops/railway-deployment.md` ریپوی اصلی مستند است، دستور CLI دیگری از روی منبع تأییدشده به کار نرفته؛ این راهنما عمداً قدم‌های داشبوردی می‌گوید.
-8. **اندازهٔ Volume برای `./storage`** — حجم فایل‌های زنده (که بخشی از آن‌ها پیش‌تر از دست رفته) اندازه‌گیری نشده؛ قبل از سفارش Volume برآورد کنید.
+8. **حجم فایل‌های زنده برای باکت S3** — اندازه‌گیری نشده؛ قبل از انتقال (blocker #4) برآورد کنید.
 9. **مقیاس‌پذیری replica** — فعلاً ۱ replica فرض شده (§۳)؛ چند replica یعنی چند حافظهٔ quota/کشِ جدا.
 10. **ساعت/تایم‌زون سرویس‌ها** — محاسبه‌های adhan و hifz به ساعت UTC تکیه می‌کنند؛ اگر Railway ساعت کانتینر را UTC نگه ندارد (معمولاً نگه می‌دارد)، باید جداگانه چک شود.

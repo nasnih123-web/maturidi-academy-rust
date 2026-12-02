@@ -1,18 +1,40 @@
-# Railway — service "api" (root directory: repository root)
-# Schema: Railway config-as-code (railway.toml). Deploy status: prepared,
-# NOT deployed — no Railway account action has been taken for the Rust
-# server, and the image has not been built yet (no Docker daemon in this
-# workspace; see scripts/cutover-README.md). Mirrors the original
-# apps/api/railway.toml shape: DOCKERFILE builder, /health healthcheck.
+# Railway — service "api" (the Rust binary; root directory: repository root)
+#
+# Config-as-code (railway.toml). Deploy status: prepared, NOT deployed —
+# no Railway project exists for the Rust server yet (Release Blockers
+# #11). The image builds and boots in CI (`docker` job, ADR-150/171).
+#
+# IMPORTANT (checked 2026-12-02 against docs.railway.com/config-as-code):
+# Railway has deprecated config-as-code: existing services keep reading
+# railway.toml only until the 2027-01-01 hard cutoff, and new services
+# cannot opt in (ADR-172). The Rust service will be new, so assume this
+# file is NOT read. So nothing below may be load-bearing: every value here is
+# ALSO listed in RAILWAY.md §2 as a dashboard setting, and the image
+# itself carries the start command (Dockerfile CMD). Moving to Railway
+# Infrastructure as Code (.railway/railway.ts) is a follow-up for
+# whoever creates the project — it is not done here because no Railway
+# project may be created or modified from this repo.
 [build]
 builder = "DOCKERFILE"
 dockerfilePath = "Dockerfile"
 
 [deploy]
-# $PORT is injected by Railway; the binary reads PORT itself (default 8000).
-# Single process per replica; scale with Railway replicas instead of workers.
+# Same as the Dockerfile CMD, so "Railway ignored startCommand" (a lesson
+# from the original project) cannot bite: both run the same binary.
+# The binary reads $PORT (Railway injects it) and binds 0.0.0.0:$PORT.
 startCommand = "./maturidi-api-rs"
-healthcheckPath = "/health"
+# /ready, not /health: Railway's healthcheck gates only the switch to a
+# new deployment, and /ready answers 200 only when the database answers
+# SELECT 1 (503 otherwise). A deploy with a broken DATABASE_URL therefore
+# never takes traffic. A storage misconfiguration never gets this far:
+# in production the binary exits 1 at boot (ADR-162).
+healthcheckPath = "/ready"
 healthcheckTimeout = 300
 restartPolicyType = "ON_FAILURE"
 restartPolicyMaxRetries = 10
+# No preDeployCommand on purpose (ADR-171): this image has no Python and
+# no Alembic, and migrations are never implicit. Run
+# scripts/release-migrate.sh as the explicit release step BEFORE
+# deploying a build that needs a new schema.
+# Replicas: exactly 1 (per-process quotas/caches, cutover-README §3) —
+# set in the dashboard; not expressed here.
