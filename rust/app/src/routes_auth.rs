@@ -859,8 +859,21 @@ pub async fn register(
         for notif_type in ["security", "product", "marketing"] {
             let enabled =
                 !(matches!(channel, "sms" | "push" | "web_push") && notif_type == "marketing");
-            db.execute("INSERT INTO notification_preferences (id, user_id, channel, notif_type, enabled, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?)", &[(new_id()).into_arg(), (user_id).into_arg(), (channel).into_arg(), (notif_type).into_arg(), (enabled).into_arg(), (utc_now()).into_arg()])
+            // The Alembic `notification_preferences` table has no
+            // created_at column (model NotificationPreference, migration
+            // bd898906c7e2) — inserting one 500'd every registration on
+            // the real schema (blocker #19, ADR-186).
+            db.execute(
+                "INSERT INTO notification_preferences (id, user_id, channel, notif_type, enabled) \
+                 VALUES (?, ?, ?, ?, ?)",
+                &[
+                    (new_id()).into_arg(),
+                    (user_id).into_arg(),
+                    (channel).into_arg(),
+                    (notif_type).into_arg(),
+                    (enabled).into_arg(),
+                ],
+            )
             .await?;
         }
     }

@@ -171,12 +171,26 @@ jobs:
         # production container on local disk refuses to start.
         run: |
           set +e
-          timeout 60 docker run --name api-local -e APP_ENV=production -e STORAGE_PROVIDER=local -e PORT=18124 maturidi-api-rs:ci > boot.log 2>&1
+          # 1. Default (placeholder) secrets: the boot secret guard
+          #    (boot_checks.rs, from #6) refuses first.
+          timeout 60 docker run --name api-secrets -e APP_ENV=production -e STORAGE_PROVIDER=local -e PORT=18124 maturidi-api-rs:ci > boot-secrets.log 2>&1
+          code=$?
+          docker rm -f api-secrets >/dev/null 2>&1 || true
+          cat boot-secrets.log
+          if [ "$code" != 1 ]; then echo "expected exit 1 (secret guard), got $code" >&2; exit 1; fi
+          grep -q "insecure secrets" boot-secrets.log || exit 1
+          # 2. Strong CI-only secrets (not real keys) but local storage:
+          #    the storage guard (ADR-162/171) refuses.
+          timeout 60 docker run --name api-local -e APP_ENV=production -e STORAGE_PROVIDER=local -e PORT=18124 \
+            -e JWT_SECRET=ci-only-jwt-not-a-real-secret-aaaaaaaaaaaaaaaa \
+            -e ENCRYPTION_KEY=ci-only-enc-not-a-real-secret-bbbbbbbbbbbbbbbb \
+            -e STORAGE_SIGNING_SECRET=ci-only-sign-not-a-real-secret-cccccccccccccc \
+            maturidi-api-rs:ci > boot.log 2>&1
           code=$?
           set -e
           docker rm -f api-local >/dev/null 2>&1 || true
           cat boot.log
-          if [ "$code" != 1 ]; then echo "expected exit 1, got $code" >&2; exit 1; fi
+          if [ "$code" != 1 ]; then echo "expected exit 1 (storage guard), got $code" >&2; exit 1; fi
           grep -q "storage provider is local in production" boot.log
       - name: Install syft
         uses: anchore/sbom-action/download-syft@v0

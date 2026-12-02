@@ -70,7 +70,12 @@ pub fn user_from_row(row: &DynRow) -> Result<UserRow, ApiError> {
         password_hash: row.try_get("password_hash")?,
         locale: row.try_get("locale")?,
         avatar_media_id: row.try_get("avatar_media_id")?,
-        date_of_birth: row.try_get("date_of_birth")?,
+        // `users.date_of_birth` is DATE in the Alembic schema (and in
+        // TEST_SCHEMA since ADR-186): decode as a date, expose the same
+        // ISO `YYYY-MM-DD` string the API always returned.
+        date_of_birth: row
+            .try_get::<Option<chrono::NaiveDate>, _>("date_of_birth")?
+            .map(|d| d.format("%Y-%m-%d").to_string()),
         gender: row.try_get("gender")?,
         country_code: row.try_get("country_code")?,
         is_active: row.try_get("is_active")?,

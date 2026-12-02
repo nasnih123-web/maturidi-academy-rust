@@ -272,15 +272,15 @@ struct Donation {
 
 impl Donation {
     fn from_row(row: &DynRow) -> Result<Self, ApiError> {
-        // `donations.amount` is INTEGER in TEST_SCHEMA (ADR-028: read
-        // as i32); production is BigInteger.
+        // `donations.amount` is BIGINT in production (BigInteger) and,
+        // since ADR-186, in TEST_SCHEMA too: read as i64.
         Ok(Self {
             id: row.try_get::<Uuid, _>("id")?,
             payment_intent_id: row.try_get::<Uuid, _>("payment_intent_id")?,
             gateway: row.try_get::<String, _>("gateway")?,
             gateway_reference: row.try_get::<String, _>("gateway_reference")?,
             status: row.try_get::<String, _>("status")?,
-            amount: row.try_get::<i32, _>("amount")? as i64,
+            amount: row.try_get::<i64, _>("amount")?,
             currency: row.try_get::<String, _>("currency")?,
             campaign_id: row.try_get::<Option<Uuid>, _>("campaign_id")?,
             donor_name: row.try_get::<Option<String>, _>("donor_name")?,

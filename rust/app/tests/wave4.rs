@@ -183,8 +183,8 @@ async fn grant(env: &Env, user_id: &str, keys: &[&str]) {
         if existing.is_none() {
             env.db
                 .execute(
-                    "INSERT INTO permissions (id, key, created_at) VALUES (?, ?, ?)",
-                    &[perm_id.into_arg(), (*key).into_arg(), now.into_arg()],
+                    "INSERT INTO permissions (id, key) VALUES (?, ?)",
+                    &[perm_id.into_arg(), (*key).into_arg()],
                 )
                 .await
                 .unwrap();
@@ -199,8 +199,12 @@ async fn grant(env: &Env, user_id: &str, keys: &[&str]) {
     }
     env.db
         .execute(
-            "INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)",
-            &[as_uuid(user_id).into_arg(), role_id.into_arg()],
+            "INSERT INTO user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
+            &[
+                as_uuid(user_id).into_arg(),
+                role_id.into_arg(),
+                chrono::Utc::now().into_arg(),
+            ],
         )
         .await
         .unwrap();
@@ -211,7 +215,7 @@ async fn set_setting(env: &Env, key: &str, value: &Value) {
     let envelope = encrypt_value(&test_config(), &serde_json::to_string(value).unwrap());
     env.db
         .execute(
-            "INSERT INTO platform_settings (key, value, encryption_key_version) VALUES (?, ?, 1) \
+            "INSERT INTO platform_settings (key, value, encryption_key_version, updated_at) VALUES (?, ?, 1, CURRENT_TIMESTAMP) \
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             &[key.into_arg(), envelope.into_arg()],
         )

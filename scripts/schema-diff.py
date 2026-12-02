@@ -12,7 +12,7 @@ database (the same statement split `init_test_schema` uses, so it is
 exactly what the PG smokes apply). Both databases are then read from
 information_schema / pg_catalog and compared.
 
-Findings (one stable line each, so they can be baselined):
+Findings (one stable line each):
   missing_table <t>                      TEST_SCHEMA table absent from the migrated DB
   missing_column <t>.<c>                 TEST_SCHEMA column absent from the migrated DB
   type <t>.<c> test=<x> migrated=<y>     different column type (text/varchar/bpchar
@@ -22,18 +22,22 @@ Findings (one stable line each, so they can be baselined):
   required_unmapped <t>.<c>              migrated column is NOT NULL with no default and
                                          TEST_SCHEMA does not have it, so no Rust INSERT
                                          can ever fill it
+  default_missing <t>.<c>                TEST_SCHEMA gives the column a DEFAULT but the
+                                         migrated column is NOT NULL with none (the Python
+                                         models default it client-side), so a Rust INSERT
+                                         that omits it passes the tests and fails in
+                                         production (ADR-186)
 Informational only (printed, never fail): migrated tables TEST_SCHEMA does
 not have, and CHECK constraints on shared tables (SQLite tests never
 enforce them; the migrated-schema PG smokes do).
 
-Baseline: scripts/schema-drift-baseline.txt holds the known findings —
-the blocker #19 work list. The run fails on any finding NOT in the
-baseline, and reports baseline lines that are now fixed (remove them).
-`--write-baseline` rewrites the baseline from the current findings.
+Strict since ADR-186: the known-drift baseline (blocker #19) was worked
+down to zero and removed. The run FAILS ON ANY FINDING — a new drift is
+fixed in TEST_SCHEMA or in the Rust code, never baselined.
 
 Usage:
   python3 scripts/schema-diff.py --migrated-url postgres://... \
-      --scratch-db test_schema_ref [--report FILE] [--write-baseline]
+      --scratch-db test_schema_ref [--report FILE]
 Requires: asyncpg.
 """
 from __future__ import annotations
@@ -50,7 +54,6 @@ import asyncpg
 
 REPO = Path(__file__).resolve().parent.parent
 DB_RS = REPO / "rust" / "app" / "src" / "db.rs"
-BASELINE = REPO / "scripts" / "schema-drift-baseline.txt"
 
 TEXT_FAMILY = {"text", "varchar", "bpchar", "citext", "name"}
 
@@ -111,7 +114,6 @@ async def main() -> int:
     ap.add_argument("--migrated-url", default=os.environ.get("MIGRATED_DATABASE_URL"))
     ap.add_argument("--scratch-db", default="test_schema_ref")
     ap.add_argument("--report", default=None)
-    ap.add_argument("--write-baseline", action="store_true")
     args = ap.parse_args()
     if not args.migrated_url:
         sys.exit("schema-diff: --migrated-url (or MIGRATED_DATABASE_URL) is required")
@@ -159,6 +161,8 @@ async def main() -> int:
                 findings.append(f"type {table}.{col} test={tc['udt_name']} migrated={mc['udt_name']}")
             if tc["is_nullable"] == "YES" and mc["is_nullable"] == "NO":
                 findings.append(f"nullability {table}.{col}")
+            if has_default(tc) and mc["is_nullable"] == "NO" and not has_default(mc):
+                findings.append(f"default_missing {table}.{col}")
         for col in sorted(mcols):
             mc = mcols[col]
             if col not in tcols and mc["is_nullable"] == "NO" and not has_default(mc):
@@ -167,31 +171,12 @@ async def main() -> int:
     extra_tables = sorted(t for t in mig_cols if t not in test_cols and t != "alembic_version")
     shared_checks = [c for c in checks if c["table_name"] in test_cols]
 
-    baseline: set[str] = set()
-    if BASELINE.exists():
-        for line in BASELINE.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#"):
-                baseline.add(line)
-    current = set(findings)
-    new = sorted(current - baseline)
-    fixed = sorted(baseline - current)
-
     lines = [
         f"# schema-diff — migrated head {head}, {len(test_cols)} TEST_SCHEMA tables, "
         f"{len(mig_cols)} migrated tables",
-        f"findings: {len(findings)} (baselined {len(current & baseline)}, NEW {len(new)}, "
-        f"fixed since baseline {len(fixed)})",
+        f"findings: {len(findings)} (strict: every finding fails the job, ADR-186)",
         "",
-        "## NEW findings (fail the job)" if new else "## NEW findings: none",
-        *new,
-        "",
-        "## Baseline lines now fixed (remove them from scripts/schema-drift-baseline.txt)"
-        if fixed
-        else "## Baseline lines now fixed: none",
-        *fixed,
-        "",
-        "## All current findings",
+        "## Findings" if findings else "## Findings: none",
         *sorted(findings),
         "",
         f"## Info: {len(extra_tables)} migrated tables not in TEST_SCHEMA",
@@ -207,24 +192,12 @@ async def main() -> int:
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as fh:
-            fh.write("### TEST_SCHEMA vs migrated schema (blocker #19)\n\n```\n")
-            fh.write("\n".join(lines[:2 + 2 + len(new) + 2 + len(fixed)]) + "\n```\n")
-
-    if args.write_baseline:
-        header = [
-            "# Known TEST_SCHEMA vs migrated-schema drift (blocker #19, ADR-170).",
-            "# Written by: python3 scripts/schema-diff.py --write-baseline",
-            "# Every line is a real difference still to fix — remove a line when",
-            "# its drift is fixed (TEST_SCHEMA corrected, or the Rust code adapted).",
-            f"# Generated against migrated head {head}.",
-        ]
-        BASELINE.write_text("\n".join(header + sorted(findings)) + "\n", encoding="utf-8")
-        print(f"schema-diff: baseline rewritten ({len(findings)} lines)")
-        return 0
-    if new:
-        print(f"schema-diff: FAIL — {len(new)} finding(s) not in the baseline", file=sys.stderr)
+            fh.write("### TEST_SCHEMA vs migrated schema (ADR-170, strict since ADR-186)\n\n```\n")
+            fh.write("\n".join(lines[: 4 + len(findings)]) + "\n```\n")
+    if findings:
+        print(f"schema-diff: FAIL — {len(findings)} finding(s)", file=sys.stderr)
         return 1
-    print("schema-diff: PASS — no drift beyond the baseline")
+    print("schema-diff: PASS — TEST_SCHEMA matches the migrated schema")
     return 0
 
 

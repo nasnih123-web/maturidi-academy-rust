@@ -899,8 +899,8 @@ pub async fn reencrypt_secrets(
         match reencrypt_envelope(&state.config, &value, current) {
             Ok(Some(new_env)) => {
                 db.execute(
-                    "UPDATE platform_settings SET value = ?, encryption_key_version = ? WHERE key = ?",
-                    &[new_env.into_arg(), current.into_arg(), key.into_arg()],
+                    "UPDATE platform_settings SET value = ?, encryption_key_version = ?, updated_at = ? WHERE key = ?",
+                    &[new_env.into_arg(), current.into_arg(), utc_now().into_arg(), key.into_arg()],
                 )
                 .await?;
                 out["settings_rotated"] = json!(out["settings_rotated"].as_i64().unwrap_or(0) + 1);
@@ -5037,7 +5037,9 @@ pub async fn get_user_overview(
         .try_get("c")?;
     let donation_total: Option<i64> = db
         .fetch_one(
-            "SELECT COALESCE(SUM(amount), 0) AS t FROM donations \
+            // SUM(BIGINT) is NUMERIC on Postgres: cast back so the i64
+            // decode works on the real schema (ADR-186).
+            "SELECT CAST(COALESCE(SUM(amount), 0) AS BIGINT) AS t FROM donations \
              WHERE donor_id = ? AND status = 'succeeded'",
             &[user_id.into_arg()],
         )
@@ -5054,7 +5056,7 @@ pub async fn get_user_overview(
     let mut donations_recent_out = Vec::new();
     for d in donations_recent {
         let id: Uuid = d.try_get("id")?;
-        let amount: i32 = d.try_get("amount")?;
+        let amount: i64 = d.try_get("amount")?;
         let currency: String = d.try_get("currency")?;
         let gateway: Option<String> = d.try_get("gateway")?;
         let status: String = d.try_get("status")?;
@@ -5675,7 +5677,7 @@ async fn build_timeline(db: &Db, user_id: Uuid, user: &UserRow) -> ApiResult<Vec
         )
         .await?
     {
-        let amount: i32 = d.try_get("amount")?;
+        let amount: i64 = d.try_get("amount")?;
         let currency: String = d.try_get("currency")?;
         let status: String = d.try_get("status")?;
         let gateway: Option<String> = d.try_get("gateway")?;
@@ -5965,8 +5967,10 @@ pub async fn patch_user_roles(
     .await?;
     for rid in &wanted_ids {
         db.execute(
-            "INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)",
-            &[user_id.into_arg(), (*rid).into_arg()],
+            // user_roles.created_at is NOT NULL with no server default
+            // in the Alembic schema (ADR-186).
+            "INSERT INTO user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
+            &[user_id.into_arg(), (*rid).into_arg(), utc_now().into_arg()],
         )
         .await?;
     }

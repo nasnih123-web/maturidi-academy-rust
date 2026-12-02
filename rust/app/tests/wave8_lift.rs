@@ -201,8 +201,8 @@ async fn grant_permission(env: &Env, user_id: &str, key: &str) {
         .unwrap();
     env.db
         .execute(
-            "INSERT INTO permissions (id, key, created_at) VALUES (?, ?, ?)",
-            &[perm_id.into_arg(), key.into_arg(), now.into_arg()],
+            "INSERT INTO permissions (id, key) VALUES (?, ?)",
+            &[perm_id.into_arg(), key.into_arg()],
         )
         .await
         .unwrap();
@@ -215,8 +215,12 @@ async fn grant_permission(env: &Env, user_id: &str, key: &str) {
         .unwrap();
     env.db
         .execute(
-            "INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)",
-            &[as_uuid(user_id).into_arg(), role_id.into_arg()],
+            "INSERT INTO user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
+            &[
+                as_uuid(user_id).into_arg(),
+                role_id.into_arg(),
+                chrono::Utc::now().into_arg(),
+            ],
         )
         .await
         .unwrap();
