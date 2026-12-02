@@ -98,7 +98,9 @@ mod voice_intents;
 mod voice_tts;
 mod workflow;
 
-pub use db::{init_test_schema, Arg, Db, IntoArg, TEST_SCHEMA};
+pub use db::{
+    init_test_schema, parse_pool_max, Arg, Db, IntoArg, Tx, DEFAULT_POOL_MAX, TEST_SCHEMA,
+};
 use errors::ApiError;
 /// Distributed rate limiter — public so integration tests (Wave 9 PR-2)
 /// can exercise its Redis path directly: the limiter is the only
