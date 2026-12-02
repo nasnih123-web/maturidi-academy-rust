@@ -1102,6 +1102,10 @@ pub async fn verify_phone_request(
     Ok(Json(json!({ "message": "کد تأیید پیامک شد" })))
 }
 
+/// Per-user attempts on `POST /auth/verify-phone` (audit M-8).
+pub const VERIFY_PHONE_LIMIT: u32 = 10;
+pub const VERIFY_PHONE_WINDOW_S: u64 = 3600;
+
 pub async fn verify_phone(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1110,6 +1114,15 @@ pub async fn verify_phone(
     let ctx_user = authenticate(&state, &headers, "/api/v1/auth/verify-phone").await?;
     let db = state.db_or_500()?;
     let ctx = Ctx::new(&state, db);
+    // Audit M-8: the 6-digit code (10^6 space) had no attempt limit
+    // while valid. 10 tries per user per hour.
+    crate::auth_service::check_rl(
+        &ctx,
+        &format!("verify_phone:{}", ctx_user.user.id),
+        VERIFY_PHONE_LIMIT,
+        VERIFY_PHONE_WINDOW_S,
+    )
+    .await?;
     let parsed = parse_body(&body)?;
     let phone = req_str(&parsed, "phone", 8, 32)?;
     let code = req_str(&parsed, "code", 4, 16)?;

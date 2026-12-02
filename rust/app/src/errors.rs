@@ -79,9 +79,23 @@ impl ApiError {
     }
 }
 
+tokio::task_local! {
+    /// The current request's id, set by
+    /// `http_layers::request_id_and_access_log` for the whole request.
+    pub static REQUEST_ID: String;
+}
+
+/// The id of the request being handled (the `X-Request-ID` echoed on
+/// the response), or a fresh UUID outside a request scope.
+pub fn current_request_id() -> String {
+    REQUEST_ID
+        .try_with(|r| r.clone())
+        .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string())
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let request_id = uuid::Uuid::new_v4().to_string();
+        let request_id = current_request_id();
         let body = json!({
             "error": {
                 "code": self.code,
