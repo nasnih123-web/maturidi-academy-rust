@@ -23,12 +23,36 @@ use crate::{crypto::hmac_sha256_hex, errors::ApiError, sigv4, Config};
 pub const SIGNED_PURPOSE_AVATAR: &str = "avatar";
 
 /// `storage_signing_keys(settings)` — current key first, then previous.
+///
+/// `STORAGE_SIGNING_SECRET` is required in production/staging (the boot
+/// guard in `boot_checks` refuses to start without it). Only `dev` and
+/// `test` may fall back to the JWT secret, and that fallback is logged
+/// once. If a strict environment ever reaches this without the secret
+/// (an `AppState` built without the boot guard), a random per-process
+/// key is used instead: links stop verifying across restarts, but they
+/// are never signed with a guessable default.
 pub fn storage_signing_keys(config: &Config) -> Vec<String> {
     let mut keys = Vec::new();
     let current = config.storage_signing_secret.trim();
     if !current.is_empty() {
         keys.push(current.to_string());
+    } else if crate::boot_checks::is_strict_env(&config.app_env) {
+        static EPHEMERAL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let key = EPHEMERAL.get_or_init(|| {
+            tracing::error!(
+                "STORAGE_SIGNING_SECRET is unset in {}: signing with a random per-process key",
+                config.app_env
+            );
+            crate::crypto::token_hex(32)
+        });
+        keys.push(key.clone());
     } else {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "STORAGE_SIGNING_SECRET is unset: dev/test fallback to JWT_SECRET for signed URLs"
+            );
+        });
         keys.push(config.jwt_secret.clone());
     }
     let previous = config.storage_signing_secret_previous.trim();
@@ -36,6 +60,16 @@ pub fn storage_signing_keys(config: &Config) -> Vec<String> {
         keys.push(previous.to_string());
     }
     keys
+}
+
+/// Constant-time equality for hex/base64 signatures (audit L-1): the
+/// time taken does not depend on where the first mismatch is.
+pub fn ct_eq_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// `verify_download_sig(key, exp, sig, purpose)` — expiry first, then
@@ -48,7 +82,7 @@ pub fn verify_download_sig(config: &Config, key: &str, exp: i64, sig: &str, purp
     let msg = format!("{purpose}:{key}:{exp}");
     storage_signing_keys(config)
         .iter()
-        .any(|k| hmac_sha256_hex(k.as_bytes(), msg.as_bytes()) == sig)
+        .any(|k| ct_eq_str(&hmac_sha256_hex(k.as_bytes(), msg.as_bytes()), sig))
 }
 
 fn safe_path(base: &Path, key: &str) -> Result<PathBuf, ApiError> {

@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::ratelimit::{bound_window_map, MEM_MAX_KEYS, MEM_SWEEP_AT};
 use crate::{
     audit::{emit_event, log_audit},
     authn::{authenticate, client_ip, require_permission, AuthCtx},
@@ -102,7 +103,9 @@ fn pages_of(total: i64, per_page: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Quota (`fatwa/service.py::check_quota`) — in-process sliding windows.
+// Quota (`fatwa/service.py::check_quota`) — in-process sliding windows,
+// bounded like the rate limiter's memory map (see `bound_window_map`):
+// anonymous callers are keyed by IP, so the maps must not grow forever.
 // ---------------------------------------------------------------------------
 
 static QUOTA_MINUTE: std::sync::LazyLock<Mutex<HashMap<String, VecDeque<Instant>>>> =
@@ -157,7 +160,20 @@ pub(crate) async fn check_quota(
     let rpm = ai_int_setting(state, "ai.rate_per_minute", 5).await;
     {
         let mut map = QUOTA_MINUTE.lock().expect("quota minute lock");
-        let dq = map.entry(format!("rpm:{endpoint}:{key}")).or_default();
+        let map_key = format!("rpm:{endpoint}:{key}");
+        if !map.contains_key(&map_key) {
+            bound_window_map(
+                &mut *map,
+                MEM_SWEEP_AT,
+                MEM_MAX_KEYS,
+                |dq| {
+                    prune(dq, Duration::from_secs(60));
+                    !dq.is_empty()
+                },
+                |dq| dq.back().copied(),
+            );
+        }
+        let dq = map.entry(map_key).or_default();
         prune(dq, Duration::from_secs(60));
         if dq.len() as i64 >= rpm {
             return Err(ApiError::with_details(
@@ -205,7 +221,20 @@ pub(crate) async fn check_quota(
         }
     } else {
         let mut map = QUOTA_DAILY.lock().expect("quota daily lock");
-        let dq = map.entry(format!("daily:{endpoint}:{key}")).or_default();
+        let map_key = format!("daily:{endpoint}:{key}");
+        if !map.contains_key(&map_key) {
+            bound_window_map(
+                &mut *map,
+                MEM_SWEEP_AT,
+                MEM_MAX_KEYS,
+                |dq| {
+                    prune(dq, Duration::from_secs(86400));
+                    !dq.is_empty()
+                },
+                |dq| dq.back().copied(),
+            );
+        }
+        let dq = map.entry(map_key).or_default();
         prune(dq, Duration::from_secs(86400));
         if dq.len() as i64 >= quota {
             return Err(ApiError::with_details(

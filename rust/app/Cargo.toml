@@ -13,11 +13,11 @@ path = "src/main.rs"
 axum = { version = "0.8", features = ["multipart", "ws"] }
 tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["trace"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "catch-panic", "compression-gzip", "set-header", "util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sqlx = { version = "0.9", features = ["any", "postgres", "sqlite", "runtime-tokio", "tls-rustls-ring", "chrono", "uuid", "json"] }
-redis = { version = "0.32", features = ["tokio-comp"] }
+redis = { version = "0.32", features = ["tokio-comp", "connection-manager"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 bytes = "1"
 # Wave 9 PR-3 — real mail/SMS (ADR-158): lettre for SMTP, futures-util
@@ -30,7 +30,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 regex = "1"
 unicode-normalization = "0.1"
 # Wave 2 — auth
-jsonwebtoken = "9"
+# GHSA-h395-gr6q-cpjc: claim-type confusion fixed in 10.3.0. The 10.x
+# line needs an explicit crypto backend. aws_lc_rs, not rust_crypto:
+# rust_crypto pulls in the `rsa` crate (RUSTSEC-2023-0071, no fix),
+# which `cargo audit` in CI rejects. Only HS256 is used; PEM support
+# (default `use_pem`) is not needed.
+jsonwebtoken = { version = "10.3", default-features = false, features = ["aws_lc_rs"] }
 argon2 = "0.5"
 rand = "0.8"
 uuid = { version = "1", features = ["v4", "serde"] }

@@ -1697,6 +1697,15 @@ fn claim_increment_key(key: &str) -> bool {
     if guard.contains_key(key) {
         return false;
     }
+    // Hard cap (audit M-4): within the 10-minute window a client can
+    // send any number of distinct keys; past the cap the oldest go.
+    crate::ratelimit::bound_window_map(
+        &mut *guard,
+        crate::ratelimit::MEM_MAX_KEYS,
+        crate::ratelimit::MEM_MAX_KEYS,
+        |_| true,
+        |ts| Some(*ts),
+    );
     guard.insert(key.to_string(), now);
     true
 }

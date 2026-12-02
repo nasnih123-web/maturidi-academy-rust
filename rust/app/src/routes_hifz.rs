@@ -253,6 +253,19 @@ fn purge_rate_limited(ctx: &AuthCtx) -> bool {
     };
     let now = Instant::now();
     let window = Duration::from_secs(3600);
+    if !guard.contains_key(&key) {
+        // Bounded like the rate limiter's memory map (audit M-4).
+        crate::ratelimit::bound_window_map(
+            &mut *guard,
+            crate::ratelimit::MEM_SWEEP_AT,
+            crate::ratelimit::MEM_MAX_KEYS,
+            |v| {
+                v.retain(|t| now.duration_since(*t) <= window);
+                !v.is_empty()
+            },
+            |v| v.last().copied(),
+        );
+    }
     let entries = guard.entry(key).or_default();
     entries.retain(|t| now.duration_since(*t) <= window);
     if entries.len() >= 3 {
