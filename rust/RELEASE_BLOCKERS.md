@@ -155,16 +155,45 @@ linked from `rust/MAP.md` and `README.md`.
   sustained concurrency) and a FastAPI-vs-Rust comparison report are
   delivered.
 
-### 14. Re-lock to the live original `main` + port the API deltas — closed by branch `port/sync-original-main` once CI is green (ADR-185)
-- **What:** the old lock (head `f2a3b4c5d6e7`) was behind the live original `main` (PRs #195–#205: Quran children section, library permanent delete, hifz dispute calibration + live-stream changes, `?editions=`, 4 migrations → head `0f64b32a1eae`).
-- **Done on this branch:** deltas ported with tests (`rust/app/tests/wave9_port.rs`, incl. `wave9_port_pg_smoke`); the lock moved to original main `6a2edbd28dac5236a9666baadd240dd884e3ef9d` / tree `282020a9bfb6f3bc60aff73b07cfc8c18c773846` / head `0f64b32a1eae` in `ci.yml`, `scripts/alembic-check.sh` (125 tables) and `scripts/cutover.sh`.
-- **Unblocks when:** all CI jobs (incl. `alembic`) are green on this branch, and `scripts/locked-base.env` on the docs branch `chore/cutover-and-schema` is moved to the same three values when the branches meet (`LOCKED_COMMIT=6a2edbd28dac5236a9666baadd240dd884e3ef9d`, `LOCKED_TREE=282020a9bfb6f3bc60aff73b07cfc8c18c773846`, `ALEMBIC_HEAD=0f64b32a1eae`).
+### 20. Railway config-as-code deprecated — PR-4 (ADR-172)
+- **What:** Railway stops reading `railway.toml` on 2027-01-01 and new services cannot opt in; the deploy is documented as manual dashboard settings in `RAILWAY.md`.
+- **Why it blocks:** a dashboard-only config can drift silently from the documented one.
+- **Unblocks when:** the staging project is created with exactly the `RAILWAY.md` §2/§6 settings (screenshots or a Railway IaC file reviewed against it).
 
-### 17. Production secret boot guard + trusted-proxy handling — branch `fix/security-hardening` (note from this branch)
-- **Note:** original PR #197 also added `GZipMiddleware(minimum_size=1000)`. This branch deliberately does **not** add a compression layer: `fix/security-hardening` adds gzip in `http_layers.rs`, and two layers would double-compress once both merge. Until that branch merges, the Rust binary serves uncompressed bodies (a size/latency difference only; no client depends on gzip). Whoever merges second must confirm exactly one compression layer exists and that SSE (`text/event-stream`) is excluded from it.
-
-### 21. Sidecar `start.sh` migrates and seeds on every boot — PR-4 (note from this branch)
+### 21. Sidecar `start.sh` migrates and seeds on every boot — PR-4 (ADR-171)
+- **What:** the original `apps/api/start.sh` runs `alembic upgrade head` and `python -m app.seed` before uvicorn on every boot.
+- **Why it blocks:** the schema would move implicitly from whatever sidecar image deploys, outside `release-migrate.sh`.
+- **Unblocks when:** the staging sidecar runs with the RAILWAY.md §6 start command override (uvicorn only), and its deploy log shows no alembic/seed run.
 - **Note:** since this branch the sidecar also serves two more paths the Rust binary relies on: `POST /api/v1/quran/hifz/attempts/{id}/dispute` (forwarded for the phoneme feedback, ADR-181) and the WebSocket `GET /api/v1/quran/hifz/attempts/{id}/stream` (relayed, ADR-183). The uvicorn-only start override must keep both served; the staging check for this blocker must include one dispute and one live-stream session through the Rust binary (also part of blocker #2's real-sidecar proof).
+
+### 22. `schema-migrated` must stay a required-quality gate — this branch (ADR-186)
+- **What:** after the integration fixes (ADR-186) the TEST_SCHEMA drift baseline and the migrated-schema PG-smoke baseline are both empty and the `schema-migrated` job fails on ANY finding. It is not yet in branch protection.
+- **Why it blocks:** while it is not a required check, a PR could merge with a new production-only SQL failure.
+- **Unblocks when:** `schema-migrated` is added to the required checks on `main` (alongside `rust`, `redis`, `docker`, `alembic`) when `integration/rust-ready` merges.
+
+## Closed by `integration/rust-ready` (#4 + #6 + #7 + #5 merged together, ADR-186)
+
+Recorded so they are not re-raised. Each is closed only because every
+CI job — including `schema-migrated`, now with empty baselines — is
+green on the integration branch.
+
+### 14. Re-lock to the live original `main` + port the API deltas (ADR-185)
+- Deltas from original PRs #195/#196/#197/#205 ported with tests (`rust/app/tests/wave9_port.rs`, incl. `wave9_port_pg_smoke`). `scripts/locked-base.env` is the single source and carries the new lock: `LOCKED_COMMIT=6a2edbd28dac5236a9666baadd240dd884e3ef9d`, `LOCKED_TREE=282020a9bfb6f3bc60aff73b07cfc8c18c773846`, `ALEMBIC_HEAD=0f64b32a1eae` (125 tables). `ci.yml` (`alembic`, `schema-migrated`), `alembic-check.sh`, `cutover.sh` and `release-migrate.sh` all read it.
+
+### 15. `cutover.sh` rejected every valid production storage config (ADR-169)
+- Script change + `wave9_pr1` `cutover_env_only_*` tests merged.
+
+### 16. General HTTP CORS + security headers absent from the binary
+- `fix/security-hardening` (`http_layers.rs`): request id + access log, app CORS from `CORS_ALLOW_ORIGINS`, widget CORS, security headers (+ HSTS in strict envs), panic catcher. Remaining staging proof (a cross-origin call from the staging web origin) belongs to PR-4.
+
+### 17. Production secret boot guard + trusted-proxy handling
+- `fix/security-hardening` (`boot_checks.rs`, `net.rs`). Compression: exactly ONE gzip layer exists (`http_layers::compression_layer`, minimum 1000 bytes, `text/event-stream`, images, gRPC and bodiless/1xx responses — incl. the hifz WebSocket upgrade — excluded); the port branch deliberately added none.
+
+### 18. Data-integrity fixes
+- `fix/data-integrity` merged.
+
+### 19. TEST_SCHEMA vs migrated-schema drift (ADR-170, fixed by ADR-186)
+- Registration 500 fixed (`notification_preferences.created_at` removed from the register INSERT and from TEST_SCHEMA); `permissions.created_at` removed from TEST_SCHEMA and from the `wave8` / `wave8_projects` fixtures; TEST_SCHEMA aligned with the Alembic schema at `0f64b32a1eae` (see ADR-186 for the list). `scripts/schema-drift-baseline.txt` and `scripts/pg-smoke-migrated-baseline.txt` are empty.
 
 ## Closed by PR-3 (recorded here so they are not re-raised)
 

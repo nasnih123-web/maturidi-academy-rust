@@ -11,14 +11,12 @@
 #   bash scripts/alembic-check.sh
 #
 # Inputs (all have defaults for a local run; CI sets them explicitly):
-#   LOCKED_COMMIT     full SHA of the locked base (default: original main
-#                     6a2edbd28dac5236a9666baadd240dd884e3ef9d, merge of PR
-#                     #205 — ADR-185). When the checkout HEAD is this commit
-#                     it is accepted; the tree hash is checked either way.
-#   LOCKED_TREE       tree hash of the locked base (default
-#                     282020a9bfb6f3bc60aff73b07cfc8c18c773846)
-#   ALEMBIC_HEAD      expected single head (default 0f64b32a1eae)
-#   (Same keys and values as scripts/locked-base.env on the docs branch.)
+#   LOCKED_COMMIT     full SHA of the locked base (default: scripts/locked-base.env;
+#                     ADR-185: original main 6a2edbd, merge of PR #205). When the
+#                     checkout HEAD is this commit it is accepted; the tree hash
+#                     is checked either way.
+#   LOCKED_TREE       tree hash of the locked base (default: scripts/locked-base.env)
+#   ALEMBIC_HEAD      expected single head (default: scripts/locked-base.env)
 #   DATABASE_URL      asyncpg URL for Alembic
 #                     (default postgresql+asyncpg://postgres:postgres@localhost:5432/alembic_check)
 #   RUST_DATABASE_URL postgres:// URL for the Rust binary
@@ -41,9 +39,18 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-LOCKED_COMMIT="${LOCKED_COMMIT:-6a2edbd28dac5236a9666baadd240dd884e3ef9d}"
-LOCKED_TREE="${LOCKED_TREE:-282020a9bfb6f3bc60aff73b07cfc8c18c773846}"
-ALEMBIC_HEAD="${ALEMBIC_HEAD:-0f64b32a1eae}"
+# Defaults come from the single locked-base file (ADR-169); an explicit
+# environment value still wins.
+LB_COMMIT="$(sed -n 's/^LOCKED_COMMIT=\([0-9a-f]\{40\}\)[[:space:]]*$/\1/p' "$REPO_ROOT/scripts/locked-base.env")"
+LB_TREE="$(sed -n 's/^LOCKED_TREE=\([0-9a-f]\{40\}\)[[:space:]]*$/\1/p' "$REPO_ROOT/scripts/locked-base.env")"
+LB_HEAD="$(sed -n 's/^ALEMBIC_HEAD=\([0-9a-f]\{12\}\)[[:space:]]*$/\1/p' "$REPO_ROOT/scripts/locked-base.env")"
+LOCKED_COMMIT="${LOCKED_COMMIT:-$LB_COMMIT}"
+LOCKED_TREE="${LOCKED_TREE:-$LB_TREE}"
+ALEMBIC_HEAD="${ALEMBIC_HEAD:-$LB_HEAD}"
+if [ -z "$LOCKED_COMMIT" ] || [ -z "$LOCKED_TREE" ] || [ -z "$ALEMBIC_HEAD" ]; then
+    echo "alembic-check: scripts/locked-base.env is missing LOCKED_COMMIT/LOCKED_TREE/ALEMBIC_HEAD" >&2
+    exit 1
+fi
 DATABASE_URL="${DATABASE_URL:-postgresql+asyncpg://postgres:postgres@localhost:5432/alembic_check}"
 RUST_DATABASE_URL="${RUST_DATABASE_URL:-postgres://postgres:postgres@localhost:5432/alembic_check}"
 ALEMBIC_CHECK_PORT="${ALEMBIC_CHECK_PORT:-18080}"
@@ -64,10 +71,10 @@ done
 
 # 1. The checkout is exactly the locked base — never a moving target.
 # Since ADR-185 the locked base is a pushed commit of the original repo
-# (main 6a2edbd, merge of PR #205), so CI checks it out by SHA directly;
-# the PR #193/#194 merge recreation (ADR-155) is gone. Identity is still
-# proven by TREE hash too, so a local checkout with the same content
-# (e.g. a rebased clone) is accepted and a wrong one fails.
+# (LOCKED_COMMIT in scripts/locked-base.env), so CI checks it out by SHA
+# directly. Identity is still proven by TREE hash too, so a local
+# checkout with the same content (e.g. a rebased clone) is accepted and
+# a wrong one fails.
 head="$(git -C "$ORIGINAL_DIR" rev-parse HEAD)"
 tree="$(git -C "$ORIGINAL_DIR" rev-parse "HEAD^{tree}")"
 if [ "$tree" != "$LOCKED_TREE" ]; then

@@ -4,14 +4,22 @@ Rust rewrite of the Maturidi Academy API server.
 
 - **Original:** `nasnih123-web/maturidi-academy` — FastAPI (Python) + Next.js + CRM + mobile + desktop.
 - **This repo:** backend API only, in Rust (Axum + Tokio + SQLx + Postgres). Web / CRM / mobile stay as they are for now and keep calling the same API.
-- **Base (locked, re-locked 2026-12-02 by ADR-185):** original `main` at `6a2edbd28dac5236a9666baadd240dd884e3ef9d` (merge of PR #205 — Quran children section), tree `282020a9bfb6f3bc60aff73b07cfc8c18c773846`, Alembic single head `0f64b32a1eae` (54 revisions; 125 public tables = 124 app + `alembic_version`). This is a pushed commit, so CI checks it out by SHA directly. It replaces the earlier lock (main `9154d17` + PRs #193/#194, never-pushed merge `5d1cb02`, head `f2a3b4c5d6e7`); the original API deltas in between (PRs #195/#196/#197/#205) are ported — see `rust/MAP.md` "Original-main sync". The base moves only by a new ADR.
+- **Base (locked, re-locked 2026-12-02 by ADR-185):** original `main` at `6a2edbd28dac5236a9666baadd240dd884e3ef9d` (merge of PR #205 — Quran children section), tree `282020a9bfb6f3bc60aff73b07cfc8c18c773846`, Alembic single head `0f64b32a1eae` (54 revisions; 125 public tables = 124 app + `alembic_version`). The single source is **`scripts/locked-base.env`** (ADR-169) — CI and every script read it; this is a pushed commit, so CI checks it out by SHA directly. It replaces the earlier lock (main `9154d17` + PRs #193/#194, never-pushed merge `5d1cb02` / pushed `b6b7217`, head `f2a3b4c5d6e7`); the original API deltas in between (PRs #195/#196/#197/#205) are ported — see `rust/MAP.md` "Original-main sync". The base moves only by a new ADR.
 - **Method:** [rust-anything](https://github.com/erkamyaman/rust-anything) 3.1.0 — record the original's behaviour, port one piece at a time, prove each piece with `app record` / `app replay` and `gate`. See `rust/MAP.md` and `rust/DECISIONS.md`.
 - **Status:** Wave 8 (lift) done — the full API is pure Rust (487 route+method combos served since the original-main sync: 478 native + 9 sidecar-contract routes — the 8 HTTP ones plus the hifz live-stream WebSocket, now relayed to the sidecar, ADR-183), the catch-all proxy is gone, and the whole app-cases replay passes locally. Nothing is deployed yet. The live project is untouched, and any future deploy would be on a new Railway server, fully separate (see `scripts/cutover.sh` + `scripts/cutover-README.md`).
 - **Wave 9 (Production Readiness, in progress):** PR-1 architecture + cutover reconciliation (merged as PR #1), PR-2 CI + build verification (merged as PR #2), PR-3 production blockers (in progress), PR-4 staging deploy on a NEW Railway project. Standing rules for Wave 9: **UIs (web, CRM, mobile, desktop) stay TypeScript — no Rust UI rewrite**; the live project, its domains/DNS and its database are never touched; every change goes in an independent PR with tests and docs; a PR is never declared complete on SQLite tests alone. What still blocks cutover is registered in **`rust/RELEASE_BLOCKERS.md`** (ADR-163) — an entry leaves that list only when its unblock condition is proven.
 
+## Deploy
+
+Not deployed. Railway deploy notes (dashboard settings — `railway.toml`
+is deprecated by Railway and not read for new services — healthcheck
+`/ready`, migration policy, first admin, sidecar start command):
+**`RAILWAY.md`**. Every environment variable the binary reads:
+**`.env.example`**. Full cutover runbook: `scripts/cutover-README.md`.
+
 ## CI
 
-`.github/workflows/ci.yml` has four jobs, all merge gates (a failing
+`.github/workflows/ci.yml` has five jobs. Four are merge gates today (a failing
 run blocks the PR — branch protection requires the checks `rust`,
 `redis`, `docker` and `alembic` on `main`; set 2026-11-23, see
 `rust/MAP.md`, Wave 9 PR-2):
@@ -25,13 +33,23 @@ run blocks the PR — branch protection requires the checks `rust`,
   rate-limit counter and 429 itself.
 - **`redis`** — `cargo test --test wave9_pr2` against the real Redis
   service (`redis:7-alpine`, `REDIS_URL` set only in this job).
-- **`docker`** — first-ever build of the repo `Dockerfile` (no push),
-  then a syft SBOM (SPDX JSON) uploaded as artifact `sbom`.
-- **`alembic`** — checks out the original repo directly at the locked
-  base SHA `6a2edbd` (read-only; no PR merge steps since ADR-185), runs `scripts/alembic-check.sh`: single Alembic head,
-  `alembic upgrade head` on a real pgvector Postgres, schema
-  verification (head `0f64b32a1eae`, 125 tables), and the Rust binary's `/ready` against the migrated
-  schema. The same script runs locally.
+- **`docker`** — build of the repo `Dockerfile` (no push), boot of the
+  image with a probe of `/health` on a non-default `$PORT`, a check that
+  `APP_ENV=production` + local storage exits 1 (ADR-171), then a syft
+  SBOM (SPDX JSON) uploaded as artifact `sbom`.
+- **`alembic`** — checks out the original repo at `LOCKED_COMMIT` from
+  `scripts/locked-base.env` (read-only), runs `scripts/alembic-check.sh`:
+  tree-hash proof, single Alembic head (`0f64b32a1eae`), `alembic upgrade
+  head` on a real pgvector Postgres, schema verification (125 tables),
+  and the Rust binary's `/ready` against the migrated schema. The same
+  script runs locally.
+- **`schema-migrated`** (ADR-170, quality gate since ADR-186) —
+  `release-migrate.sh` on a fresh pgvector DB, `cutover.sh` (`--env-only`
+  and full; exit 0 or 2 accepted), `schema-diff.py` (TEST_SCHEMA vs
+  migrated schema) and `pg-smoke-migrated.sh` (every PG smoke on the
+  migrated schema), with logs uploaded as artifact `schema-migrated`.
+  Both baselines are empty: ANY schema finding or failing smoke fails the
+  job. To be added to branch protection when this lands (blocker #22).
 
 Local verification mirrors CI: `cargo fmt --all -- --check`,
 `cargo clippy --all-targets -- -D warnings`, then the test suite one

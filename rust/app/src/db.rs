@@ -548,6 +548,30 @@ impl Db {
     pub async fn execute(&self, sql: &str, args: &[Arg]) -> Result<u64, ApiError> {
         match self {
             Db::Pg(pool) => {
+                // CI `schema-migrated` job only (ADR-170): the PG smokes
+                // reset the database with `DROP TABLE IF EXISTS <t>
+                // CASCADE` for every TEST_SCHEMA table. On the real
+                // Alembic schema that would destroy what is under test,
+                // so the reset becomes a TRUNCATE. Compiled out of
+                // release builds (the Dockerfile / production binary).
+                #[cfg(debug_assertions)]
+                if migrated_schema_smoke() {
+                    if let Some(table) = smoke_reset_target(sql) {
+                        let exists: Option<String> =
+                            sqlx::query_scalar("SELECT to_regclass($1)::text")
+                                .bind(format!("public.{table}"))
+                                .fetch_one(pool)
+                                .await?;
+                        if exists.is_some() {
+                            sqlx::query(sqlx::AssertSqlSafe(format!(
+                                "TRUNCATE TABLE {table} RESTART IDENTITY CASCADE"
+                            )))
+                            .execute(pool)
+                            .await?;
+                        }
+                        return Ok(0);
+                    }
+                }
                 let mut pg_args = PgArguments::default();
                 for a in args {
                     add_arg_pg(&mut pg_args, a);
@@ -722,6 +746,35 @@ pub fn utc_now() -> DateTime<Utc> {
 
 pub fn new_id() -> Uuid {
     Uuid::new_v4()
+}
+
+/// `PG_SMOKE_SCHEMA=migrated` — set only by the CI `schema-migrated` job
+/// (ADR-170, blocker #19): the Postgres smokes then run against the
+/// schema the original repo's Alembic migrations created, instead of
+/// dropping it and applying the hand-written `TEST_SCHEMA`. Debug builds
+/// only, so the production binary can never act on it.
+#[cfg(debug_assertions)]
+fn migrated_schema_smoke() -> bool {
+    std::env::var("PG_SMOKE_SCHEMA")
+        .map(|v| v.trim() == "migrated")
+        .unwrap_or(false)
+}
+
+/// The table name in a smoke reset statement — exactly
+/// `DROP TABLE IF EXISTS <identifier> CASCADE`, the form every PG smoke
+/// uses — or `None` for any other statement.
+#[cfg(debug_assertions)]
+fn smoke_reset_target(sql: &str) -> Option<&str> {
+    let table = sql
+        .trim()
+        .strip_prefix("DROP TABLE IF EXISTS ")?
+        .strip_suffix(" CASCADE")?
+        .trim();
+    let valid = !table.is_empty()
+        && table
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    valid.then_some(table)
 }
 
 /// Minimal DDL for the Wave 2 tables, in sqlite dialect, for tests.
@@ -1502,6 +1555,13 @@ CREATE INDEX ix_children_progress_user_id ON children_progress (user_id);
 
 /// Apply `TEST_SCHEMA` to a pool (sqlite tests only).
 pub async fn init_test_schema(db: &Db) -> Result<(), ApiError> {
+    // On the migrated schema (ADR-170) the tables already exist, created
+    // by the original repo's Alembic history — applying TEST_SCHEMA on
+    // top would fail (or, worse, mask drift). Debug builds only.
+    #[cfg(debug_assertions)]
+    if matches!(db, Db::Pg(_)) && migrated_schema_smoke() {
+        return Ok(());
+    }
     for stmt in TEST_SCHEMA.split(';') {
         let stmt = stmt.trim();
         if stmt.is_empty() {

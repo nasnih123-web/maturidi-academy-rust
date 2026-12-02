@@ -14,13 +14,15 @@ on a NEW Railway server, fully separate.
   Migrated schema: 125 public tables = 124 app tables (= `TEST_SCHEMA`'s
   124 `CREATE TABLE`s) + `alembic_version`. A pushed commit, so CI checks
   it out by SHA; `scripts/alembic-check.sh` also proves it by tree hash.
-  Same keys/values as `scripts/locked-base.env` (`LOCKED_COMMIT`,
-  `LOCKED_TREE`, `ALEMBIC_HEAD`) on the docs branch
-  `chore/cutover-and-schema`.
+  Single source: `scripts/locked-base.env` (`LOCKED_COMMIT`,
+  `LOCKED_TREE`, `ALEMBIC_HEAD`, ADR-169); every script and CI job reads
+  it (moved to these values on `integration/rust-ready`, ADR-186).
 - Previous lock (2026-11-22 → 2026-12-02, ADR-148/155): main `9154d17`
   (merge #192) + PR #193 `658fcfc` + PR #194 `e22b71d` merged locally into
   `rust-base` (`c414abb`, `5d1cb02` — never pushed; tree `73422149…`),
-  head `f2a3b4c5d6e7`, 50 revisions, 120 tables. Superseded by ADR-185.
+  head `f2a3b4c5d6e7`, 50 revisions, 120 tables; from ADR-169 until the
+  re-lock it was checked out as `b6b7217` (the original repo's own merge
+  of PR #194, same tree). Superseded by ADR-185.
 - New repo: `nasnih123-web/maturidi-academy-rust` (public, created 2026-11-22 via cloud browser, empty)
 
 ## Scope (confirmed by user 2026-11-22)
@@ -743,6 +745,44 @@ unblocks it / owner PR).
   their whole body — they share one DB and both drop/re-create the
   schema. The temporary logging is
   reverted in the same change.
+
+### chore/cutover-and-schema — cutover, release migration, schema drift (draft PR)
+
+Record: ADR-169–172; amendments to ADR-143 and ADR-155; blockers
+#14–#21 in `rust/RELEASE_BLOCKERS.md`.
+
+- **Single locked-base file** `scripts/locked-base.env` (ADR-169):
+  `cutover.sh`, `alembic-check.sh`, `release-migrate.sh` and both CI
+  migration jobs read commit / tree / head from it; nothing else
+  hardcodes them. The `alembic` job checks out `LOCKED_COMMIT`
+  directly (no more PR #193/#194 re-merge); the tree-hash proof stays.
+- **`cutover.sh` reconciled with the binary** (ADR-169): Step 1
+  mirrors `storage::validate_storage_config` (S3 in production passes,
+  local fails — before, no production config could pass, blocker
+  #15), unset mail/SMS is DEGRADED instead of "stub", expected head
+  from the file. Tests in `wave9_pr1.rs` (`cutover_env_only_*`).
+- **Explicit release migration** `scripts/release-migrate.sh`
+  (ADR-171): the only way the schema moves; refuses without
+  `CUTOVER_ACK_NEW_PROJECT=yes` or on a live host, proves the tree,
+  upgrades, verifies `alembic_version`. No migration on boot, no
+  pre-deploy command, sidecar start command overridden (RAILWAY.md §6).
+- **Schema drift made visible** (ADR-170, blocker #19): CI job
+  `schema-migrated` (not required) migrates a fresh DB with
+  `release-migrate.sh`, runs `cutover.sh` (`--env-only`, then full;
+  0/2 accepted), `scripts/schema-diff.py` (TEST_SCHEMA vs migrated,
+  baseline `scripts/schema-drift-baseline.txt`) and
+  `scripts/pg-smoke-migrated.sh` (every PG smoke on the migrated
+  schema; `PG_SMOKE_SCHEMA=migrated`, debug builds only — DROP resets
+  become TRUNCATE in `db.rs`; baseline
+  `scripts/pg-smoke-migrated-baseline.txt`). Artifacts uploaded.
+- **Image probed** (ADR-171): the `docker` job boots the image, probes
+  `/health` on a non-default `$PORT`, and asserts `APP_ENV=production`
+  + local storage exits 1. Railway healthcheck is `/ready`.
+- **Railway** (ADR-172): config-as-code is deprecated (new services
+  cannot opt in; cutoff 2027-01-01), so `RAILWAY.md` lists every
+  dashboard setting; `railway.toml` is a non-load-bearing mirror.
+  `.env.example` lists every variable the binary reads, including
+  those from the unmerged security/data branches.
 
 ### PR-4 Staging Deployment (not started)
 
