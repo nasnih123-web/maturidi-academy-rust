@@ -482,7 +482,7 @@ async fn admin_dead_letter_retry() {
     let event_id = Uuid::new_v4();
     env.db
         .execute(
-            "INSERT INTO domain_events (event_id, aggregate_type, aggregate_id, event_type, payload, schema_version, source_client, created_at, failed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO domain_events (event_id, aggregate_type, aggregate_id, event_type, payload, schema_version, source_client, created_at, failed_at, retry_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 5)",
             &[
                 event_id.into_arg(),
                 "platform".into_arg(),

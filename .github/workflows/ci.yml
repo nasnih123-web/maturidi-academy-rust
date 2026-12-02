@@ -84,7 +84,7 @@ jobs:
       - name: Release build
         run: cargo build --release -p maturidi-api-rs --locked
       - name: Tests (SQLite)
-        run: cargo test
+        run: cargo test --no-fail-fast
       - name: PostgreSQL smoke tests (sequential)
         env:
           WAVE2_PG_URL: postgres://postgres:postgres@127.0.0.1:5432/maturidi_test
