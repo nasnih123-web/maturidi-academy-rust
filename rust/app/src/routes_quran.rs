@@ -341,26 +341,103 @@ pub async fn list_surahs() -> Json<Value> {
 }
 
 /// `GET /api/v1/quran/surah/{number}`.
+///
+/// `?editions=` (original PR #197, ADR-184): a comma-separated list of
+/// edition ids (`[A-Za-z0-9_.-]+` each, else 422 `invalid_edition`);
+/// only those editions are fetched — the hifz text preload asks for
+/// `quran-uthmani` alone and skips translation/tafsir/audio.
 pub async fn get_surah(
     State(state): State<AppState>,
     Path(number_s): Path<String>,
     uri: Uri,
 ) -> ApiResult<Json<Value>> {
     let number = parse_path_int(&number_s, "number")?;
+    let params = parse_query(&uri);
+    let only_editions = match params.get("editions") {
+        None => None,
+        Some(raw) => {
+            let list: Vec<String> = raw
+                .split(',')
+                .map(|e| e.trim().to_string())
+                .filter(|e| !e.is_empty())
+                .collect();
+            let valid = |e: &String| {
+                e.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+            };
+            if list.is_empty() || !list.iter().all(valid) {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_edition",
+                    "شناسهٔ edition معتبر نیست",
+                ));
+            }
+            Some(list)
+        }
+    };
+    let db = state.db_or_500()?;
+    Ok(Json(
+        surah_bundle(
+            db,
+            &state.config,
+            number,
+            params.get("translation").map(|s| s.as_str()),
+            params.get("tafsir").map(|s| s.as_str()),
+            params.get("reciter").map(|s| s.as_str()),
+            only_editions.as_deref(),
+        )
+        .await?,
+    ))
+}
+
+/// `service.get_surah_bundle` — the surah JSON (`SurahDetailOut`).
+/// `only_editions`: keep only the requested editions in each provider
+/// group; nothing left → 422 `unknown_edition`. Shared with the
+/// children section (offline pack, auto quiz first words).
+pub(crate) async fn surah_bundle(
+    db: &Db,
+    config: &Config,
+    number: i64,
+    translation: Option<&str>,
+    tafsir: Option<&str>,
+    reciter: Option<&str>,
+    only_editions: Option<&[String]>,
+) -> Result<Value, ApiError> {
     let meta = surah_meta(number as i32)
         .ok_or_else(|| not_found("surah_not_found", "سوره‌ای با این شماره وجود ندارد"))?;
-    let params = parse_query(&uri);
-    let db = state.db_or_500()?;
-    let sel =
-        edition_selection(db, &state.config, params.get("reciter").map(|s| s.as_str())).await?;
+    let sel = edition_selection(db, config, reciter).await?;
+    let mut groups = group_editions(&sel, translation, tafsir);
+    if let Some(wanted) = only_editions {
+        let keep = |v: Option<String>| v.filter(|e| wanted.iter().any(|w| w == e));
+        let mut filtered: Vec<(String, GroupKw)> = Vec::new();
+        for (pid, kw) in groups {
+            let kept = GroupKw {
+                text: keep(kw.text),
+                translation: keep(kw.translation),
+                tafsir: keep(kw.tafsir),
+                reciter: keep(kw.reciter),
+            };
+            if kept.text.is_some()
+                || kept.translation.is_some()
+                || kept.tafsir.is_some()
+                || kept.reciter.is_some()
+            {
+                filtered.push((pid, kept));
+            }
+        }
+        if filtered.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unknown_edition",
+                "شناسهٔ edition درخواستی شناخته‌شده نیست",
+            ));
+        }
+        groups = filtered;
+    }
     let mut merged: HashMap<i64, Vec<(String, crate::quran_providers::EditionText)>> =
         HashMap::new();
     let mut edition_ids: Vec<String> = Vec::new();
-    for (pid, kw) in group_editions(
-        &sel,
-        params.get("translation").map(|s| s.as_str()),
-        params.get("tafsir").map(|s| s.as_str()),
-    ) {
+    for (pid, kw) in groups {
         let Some(provider) = find_provider(&sel.provider_map, &pid) else {
             return Err(provider_unavailable(&pid));
         };
@@ -393,13 +470,13 @@ pub async fn get_surah(
         .into_iter()
         .map(|n| ayah_out_json(number, n, &merged[&n]))
         .collect();
-    Ok(Json(json!({
+    Ok(json!({
         "surah": number,
         "name_ar": meta.name_ar,
         "name_en": meta.name_en,
         "ayahs": ayahs,
         "edition_ids": edition_ids,
-    })))
+    }))
 }
 
 /// `GET /api/v1/quran/ayah/{surah}/{ayah}`.
@@ -746,7 +823,7 @@ fn normalize_timing(
     }))
 }
 
-async fn fetch_live_timing(reciter: &str, surah: i64) -> Result<Value, String> {
+pub(crate) async fn fetch_live_timing(reciter: &str, surah: i64) -> Result<Value, String> {
     let Some((_, qid)) = TIMING_RECITERS.iter().find(|(id, _)| *id == reciter) else {
         return Err(format!("unknown reciter: {reciter}"));
     };

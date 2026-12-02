@@ -78,7 +78,7 @@ jobs:
         env:
           WAVE2_PG_URL: postgres://postgres:postgres@127.0.0.1:5432/maturidi_test
         run: |
-          for t in wave2 wave3 wave4 wave5 wave6 wave7_admin wave7_admin_content wave7_finance wave7_places_widgets wave7_social wave7_sync_telegram wave8 wave8_lift wave8_projects wave9_pr1 wave9_pr2 wave9_pr3; do
+          for t in wave2 wave3 wave4 wave5 wave6 wave7_admin wave7_admin_content wave7_finance wave7_places_widgets wave7_social wave7_sync_telegram wave8 wave8_lift wave8_projects wave9_pr1 wave9_pr2 wave9_pr3 wave9_port; do
             echo "=== $t ==="
             cargo test --test "$t" -- --test-threads=1 pg_smoke
           done
@@ -149,10 +149,11 @@ jobs:
           path: sbom.spdx.json
 
   alembic:
-    # Locked-base migration check (ADR-151, ADR-155). Checks out the ORIGINAL
-    # repo at main and recreates the locked base by merging PR #193 + #194
-    # (read-only; the locked merge commit was never pushed, so it is proven
-    # by tree hash in scripts/alembic-check.sh), runs its Alembic migrations
+    # Locked-base migration check (ADR-151, ADR-155, ADR-185). Checks out
+    # the ORIGINAL repo directly at main 6a2edbd (merge of PR #205,
+    # read-only) — the locked base is now a pushed commit, so the PR
+    # #193/#194 merge-recreation steps are gone. scripts/alembic-check.sh
+    # still proves identity by tree hash, runs the Alembic migrations
     # against a pgvector Postgres service, and proves the Rust binary's
     # /ready against the migrated schema. Everything it asserts lives in
     # scripts/alembic-check.sh so the same check runs locally.
@@ -172,32 +173,19 @@ jobs:
           --health-timeout=5s
           --health-retries=10
     env:
-      LOCKED_TREE: 73422149c202d8b4e0a4a1c0bcc8dba3f79239f0
-      ALEMBIC_HEAD: f2a3b4c5d6e7
+      LOCKED_COMMIT: 6a2edbd28dac5236a9666baadd240dd884e3ef9d
+      LOCKED_TREE: 282020a9bfb6f3bc60aff73b07cfc8c18c773846
+      ALEMBIC_HEAD: 0f64b32a1eae
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/alembic_check
       RUST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/alembic_check
     steps:
       - uses: actions/checkout@v4
-      - name: Check out the original repo at main (read-only)
+      - name: Check out the original repo at the locked base (read-only)
         uses: actions/checkout@v4
         with:
           repository: nasnih123-web/maturidi-academy
-          ref: 9154d17b9adb4f97a3ed0f956b69c1c133757a74
+          ref: 6a2edbd28dac5236a9666baadd240dd884e3ef9d
           path: original
-          fetch-depth: 0
-      - name: Recreate the locked base from PR #193 and #194 (read-only)
-        # The locked-base merge commit 5d1cb02 was created locally and never
-        # pushed to the original repo, so it cannot be checked out by SHA
-        # (ADR-155). Merging the same two PR heads onto the same main
-        # reproduces the locked base's content; scripts/alembic-check.sh
-        # proves it by tree hash. Nothing is pushed anywhere.
-        working-directory: original
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git fetch origin refs/pull/193/head:pr-193 refs/pull/194/head:pr-194
-          git merge --no-ff pr-193 -m "Merge PR #193 (recreate locked base)"
-          git merge --no-ff pr-194 -m "Merge PR #194 (recreate locked base)"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"

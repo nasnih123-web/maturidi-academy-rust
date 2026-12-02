@@ -1,0 +1,40 @@
+{
+  "case": "port-03 children quiz + submit (ADR-182)",
+  "description": "GET quiz = 3 deterministic auto mcq (ayah count, first word from the self-hosted Uthmani text, surah number) + active CRM rows; ?question_type=mcq|matching (else 422). Submit (auth): unknown id -> 422 unknown_question; mcq 3/3 -> 3 stars, >=1 -> 2, none -> 1; matching complete -> 1; stars added only on the first completion of each kind; completed = mcq + matching done.",
+  "steps": [
+    {
+      "method": "GET",
+      "path": "/api/v1/quran/children/surahs/1/quiz",
+      "auth": "none",
+      "expected_status": 200,
+      "expected": {
+        "auto_ids": [
+          "auto-mcq-1-count",
+          "auto-mcq-1-first-word",
+          "auto-mcq-1-number"
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/quran/children/surahs/1/quiz/submit",
+      "auth": "user",
+      "body": {
+        "question_type": "mcq",
+        "answers": {
+          "auto-mcq-1-count": "<correct_index>",
+          "auto-mcq-1-first-word": "<correct_index>",
+          "auto-mcq-1-number": "<correct_index>"
+        }
+      },
+      "expected_status": 200,
+      "expected": {
+        "correct_count": 3,
+        "total": 3,
+        "stars": 3,
+        "stars_added": 3,
+        "completed": false
+      }
+    }
+  ]
+}

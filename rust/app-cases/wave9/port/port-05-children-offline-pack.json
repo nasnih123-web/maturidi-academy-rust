@@ -1,0 +1,26 @@
+{
+  "case": "port-05 children offline packs (ADR-182)",
+  "description": "GET offline-pack?surah=&reciter= (default minshawi): Uthmani text + the surah audio URL + word timing when available (live timing fetch; audio never bundled). Missing surah -> 422; unknown reciter -> 422 unknown_reciter. GET offline-pack/whole-quran?reciter= -> 114 per-surah pack URLs.",
+  "steps": [
+    {
+      "method": "GET",
+      "path": "/api/v1/quran/children/offline-pack?surah=1&reciter=nobody",
+      "auth": "none",
+      "expected_status": 422,
+      "expected": {
+        "error_code": "unknown_reciter"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/quran/children/offline-pack/whole-quran",
+      "auth": "none",
+      "expected_status": 200,
+      "expected": {
+        "reciter": "minshawi",
+        "surahs_len": 114,
+        "first_pack_url": "/api/v1/quran/children/offline-pack?surah=1&reciter=minshawi"
+      }
+    }
+  ]
+}

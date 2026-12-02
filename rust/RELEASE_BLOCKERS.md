@@ -24,7 +24,7 @@ linked from `rust/MAP.md` and `README.md`.
   honest-failure path also shown (unset key → logged error, flow
   continues, resend works).
 
-### 2. The 8 sidecar routes against the real Python sidecar — PR-4
+### 2. The 8 sidecar routes (+ the dispute forward and the hifz live-stream relay) against the real Python sidecar — PR-4
 - **What:** the forwarder is hardened and mock-tested (ADR-159,
   `rust/app-cases/wave9/sidecar-contract.md`), but no request has
   ever travelled Rust → real Python sidecar → Rust.
@@ -154,6 +154,17 @@ linked from `rust/MAP.md` and `README.md`.
 - **Unblocks when:** a staging load test (representative endpoints,
   sustained concurrency) and a FastAPI-vs-Rust comparison report are
   delivered.
+
+### 14. Re-lock to the live original `main` + port the API deltas — closed by branch `port/sync-original-main` once CI is green (ADR-185)
+- **What:** the old lock (head `f2a3b4c5d6e7`) was behind the live original `main` (PRs #195–#205: Quran children section, library permanent delete, hifz dispute calibration + live-stream changes, `?editions=`, 4 migrations → head `0f64b32a1eae`).
+- **Done on this branch:** deltas ported with tests (`rust/app/tests/wave9_port.rs`, incl. `wave9_port_pg_smoke`); the lock moved to original main `6a2edbd28dac5236a9666baadd240dd884e3ef9d` / tree `282020a9bfb6f3bc60aff73b07cfc8c18c773846` / head `0f64b32a1eae` in `ci.yml`, `scripts/alembic-check.sh` (125 tables) and `scripts/cutover.sh`.
+- **Unblocks when:** all CI jobs (incl. `alembic`) are green on this branch, and `scripts/locked-base.env` on the docs branch `chore/cutover-and-schema` is moved to the same three values when the branches meet (`LOCKED_COMMIT=6a2edbd28dac5236a9666baadd240dd884e3ef9d`, `LOCKED_TREE=282020a9bfb6f3bc60aff73b07cfc8c18c773846`, `ALEMBIC_HEAD=0f64b32a1eae`).
+
+### 17. Production secret boot guard + trusted-proxy handling — branch `fix/security-hardening` (note from this branch)
+- **Note:** original PR #197 also added `GZipMiddleware(minimum_size=1000)`. This branch deliberately does **not** add a compression layer: `fix/security-hardening` adds gzip in `http_layers.rs`, and two layers would double-compress once both merge. Until that branch merges, the Rust binary serves uncompressed bodies (a size/latency difference only; no client depends on gzip). Whoever merges second must confirm exactly one compression layer exists and that SSE (`text/event-stream`) is excluded from it.
+
+### 21. Sidecar `start.sh` migrates and seeds on every boot — PR-4 (note from this branch)
+- **Note:** since this branch the sidecar also serves two more paths the Rust binary relies on: `POST /api/v1/quran/hifz/attempts/{id}/dispute` (forwarded for the phoneme feedback, ADR-181) and the WebSocket `GET /api/v1/quran/hifz/attempts/{id}/stream` (relayed, ADR-183). The uvicorn-only start override must keep both served; the staging check for this blocker must include one dispute and one live-stream session through the Rust binary (also part of blocker #2's real-sidecar proof).
 
 ## Closed by PR-3 (recorded here so they are not re-raised)
 

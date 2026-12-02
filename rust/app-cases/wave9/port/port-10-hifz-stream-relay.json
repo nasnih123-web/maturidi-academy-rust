@@ -1,0 +1,21 @@
+{
+  "case": "port-10 hifz live stream relay (ADR-183)",
+  "description": "WS /quran/hifz/attempts/{id}/stream?ticket=. The binary opens the sidecar WS first (ws:// from SIDECAR_URL; Authorization/Origin/User-Agent/Accept-Language + query forwarded), then upgrades the client and relays frames both ways, close codes untouched (4401/4400/4404/4409/4500). Sidecar unset/down, a wss:// target (no TLS feature) or a plain GET -> HTTP 503 hifz_live_unavailable.",
+  "steps": [
+    {
+      "method": "GET (WebSocket upgrade)",
+      "path": "/api/v1/quran/hifz/attempts/{id}/stream?ticket=t-123",
+      "sidecar": "mock WS echo",
+      "expected": "text/binary frames echoed; sidecar close 4409 reaches the client"
+    },
+    {
+      "method": "GET (WebSocket upgrade)",
+      "path": "/api/v1/quran/hifz/attempts/{id}/stream",
+      "sidecar": "down",
+      "expected_status": 503,
+      "expected": {
+        "error_code": "hifz_live_unavailable"
+      }
+    }
+  ]
+}

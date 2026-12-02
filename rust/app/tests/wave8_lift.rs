@@ -755,7 +755,7 @@ async fn openapi_spec_counts_and_static_route() {
         .values()
         .map(|v| v.as_object().map(|o| o.len()).unwrap_or(0))
         .sum();
-    assert_eq!(combos, 471, "openapi route+method combos");
+    assert_eq!(combos, 487, "openapi route+method combos");
 }
 
 #[tokio::test]
