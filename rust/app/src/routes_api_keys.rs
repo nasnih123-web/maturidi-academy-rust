@@ -29,6 +29,7 @@ use crate::{
     crypto::{hash_token, hmac_sha256_hex, token_urlsafe},
     db::{new_id, utc_now, Db, DynRow, IntoArg},
     errors::{ApiError, ApiResult},
+    net::PeerAddr,
     storage::storage_signing_keys,
     validate::{opt_bool, opt_int, opt_str, opt_str_list, parse_body, req_int, req_str},
     AppState,
@@ -144,11 +145,11 @@ fn validate_scopes(scopes: &[String]) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn client_ip(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or("").trim().to_string())
+/// Audit-row IP through the shared trusted-proxy helper (audit H-1:
+/// this used to read the client-controlled left `X-Forwarded-For`
+/// entry with no peer check at all).
+fn client_ip(state: &AppState, headers: &HeaderMap, peer: PeerAddr) -> Option<String> {
+    crate::authn::client_ip(headers, peer.0, &state.config.trusted_proxies)
 }
 
 async fn admin_ctx(state: &AppState, headers: &HeaderMap, path: &str) -> Result<AuthCtx, ApiError> {
@@ -159,6 +160,7 @@ async fn admin_ctx(state: &AppState, headers: &HeaderMap, path: &str) -> Result<
 
 pub async fn create_key(
     State(state): State<AppState>,
+    peer: PeerAddr,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
@@ -219,7 +221,7 @@ pub async fn create_key(
         Some(&key.id.to_string()),
         None,
         Some(json!({ "name": key.name, "key_prefix": key.key_prefix, "scopes": key.scopes })),
-        client_ip(&headers).as_deref(),
+        client_ip(&state, &headers, peer).as_deref(),
         headers
             .get(axum::http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok()),
@@ -272,6 +274,7 @@ pub async fn get_key(
 
 pub async fn update_key(
     State(state): State<AppState>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Path(key_id): Path<Uuid>,
     body: Bytes,
@@ -337,7 +340,7 @@ pub async fn update_key(
         Some(&key.id.to_string()),
         Some(old),
         Some(json!({ "is_active": key.is_active, "scopes": key.scopes, "abuse_flag": key.abuse_flag })),
-        client_ip(&headers).as_deref(),
+        client_ip(&state, &headers, peer).as_deref(),
         headers
             .get(axum::http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok()),
@@ -348,6 +351,7 @@ pub async fn update_key(
 
 pub async fn revoke_key(
     State(state): State<AppState>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Path(key_id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
@@ -370,7 +374,7 @@ pub async fn revoke_key(
         Some(&key.id.to_string()),
         None,
         Some(json!({ "is_active": false, "key_prefix": key.key_prefix })),
-        client_ip(&headers).as_deref(),
+        client_ip(&state, &headers, peer).as_deref(),
         headers
             .get(axum::http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok()),
@@ -419,7 +423,7 @@ pub fn verify_embed_token(config: &crate::Config, token: &str, widget: &str) -> 
     let keys = storage_signing_keys(config);
     if !keys
         .iter()
-        .any(|k| hmac_sha256_hex(k.as_bytes(), raw.as_bytes()) == sig)
+        .any(|k| crate::storage::ct_eq_str(&hmac_sha256_hex(k.as_bytes(), raw.as_bytes()), sig))
     {
         return None;
     }

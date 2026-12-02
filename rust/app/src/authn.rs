@@ -310,25 +310,15 @@ pub async fn roles_permissions_for(
     Ok(result)
 }
 
-/// `get_client_ip` — `X-Forwarded-For` is trusted only when the direct
-/// peer is in `trusted_proxies`; otherwise the peer address is the IP.
+/// `get_client_ip` — the one client-IP helper every module uses.
+/// `X-Forwarded-For` is honoured only through the configured trusted
+/// proxies (CIDRs or a hop count) and is walked right to left, so a
+/// client-sent left entry can never pick its own rate-limit bucket.
+/// See `net.rs`.
 pub fn client_ip(
     headers: &HeaderMap,
     peer: Option<std::net::SocketAddr>,
-    trusted: &[String],
+    trusted: &crate::net::TrustedProxies,
 ) -> Option<String> {
-    let peer_ip = peer.map(|p| p.ip().to_string());
-    if let (Some(peer_ip), Some(xff)) = (
-        &peer_ip,
-        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
-    ) {
-        if trusted.iter().any(|t| t == peer_ip) {
-            if let Some(first) = xff.split(',').next().map(str::trim) {
-                if first.parse::<std::net::IpAddr>().is_ok() {
-                    return Some(first.to_string());
-                }
-            }
-        }
-    }
-    peer_ip
+    crate::net::client_ip(headers, peer, trusted)
 }

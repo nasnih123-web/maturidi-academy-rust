@@ -53,7 +53,12 @@ fn rate_limited() -> ApiError {
     )
 }
 
-async fn check_rl(ctx: &Ctx<'_>, key: &str, limit: u32, window_s: u64) -> Result<(), ApiError> {
+pub(crate) async fn check_rl(
+    ctx: &Ctx<'_>,
+    key: &str,
+    limit: u32,
+    window_s: u64,
+) -> Result<(), ApiError> {
     if !ctx
         .state
         .limiter
@@ -339,8 +344,34 @@ pub async fn token_pair_for(
     Ok(token_pair_json(&access, &refresh, must))
 }
 
-/// `authenticate` — rate limit, pending-registration gate, credentials,
-/// TOTP (with atomic step claim), then reset the login limiter.
+/// Per-IP login attempts (Python `login:{ip}`).
+pub const LOGIN_IP_LIMIT: u32 = 20;
+pub const LOGIN_IP_WINDOW_S: u64 = 300;
+/// Per-account login attempts (audit H-2): a slow distributed guess
+/// against one account is capped no matter how many IPs it uses.
+pub const LOGIN_ID_LIMIT: u32 = 10;
+pub const LOGIN_ID_WINDOW_S: u64 = 900;
+/// Per-user wrong-TOTP attempts after a correct password.
+pub const LOGIN_TOTP_LIMIT: u32 = 5;
+pub const LOGIN_TOTP_WINDOW_S: u64 = 900;
+
+/// Rate-limit key for one login identifier: `login_id:<sha256(lower(id))>`
+/// — the raw email/phone never reaches Redis.
+pub fn login_identifier_key(identifier: &str) -> String {
+    format!("login_id:{}", hash_token(&identifier.trim().to_lowercase()))
+}
+
+/// `authenticate` — rate limits (per IP, per account, per-user TOTP),
+/// pending-registration gate, credentials, TOTP (with atomic step
+/// claim).
+///
+/// Brute-force hardening (audit H-2): Python reset the shared
+/// `login:{ip}` counter on *any* success, so an attacker could log in
+/// to their own account every 19 guesses and guess forever. Here a
+/// success only (a) resets the counters that belong to the account
+/// that just proved its password, and (b) refunds the one hit this
+/// request took on the IP counter — failures recorded there by other
+/// requests stay.
 pub async fn authenticate_user(
     ctx: &Ctx<'_>,
     identifier: &str,
@@ -349,7 +380,9 @@ pub async fn authenticate_user(
     ip: Option<&str>,
 ) -> Result<UserRow, ApiError> {
     let rl_key = format!("login:{}", ip.unwrap_or("unknown"));
-    check_rl(ctx, &rl_key, 20, 300).await?;
+    check_rl(ctx, &rl_key, LOGIN_IP_LIMIT, LOGIN_IP_WINDOW_S).await?;
+    let id_key = login_identifier_key(identifier);
+    check_rl(ctx, &id_key, LOGIN_ID_LIMIT, LOGIN_ID_WINDOW_S).await?;
     let user = get_user_by_identifier(ctx.db, identifier).await?;
     if let Some(u) = &user {
         if u.is_active && pending_setup_row(ctx.db, u.id).await?.is_some() {
@@ -373,9 +406,19 @@ pub async fn authenticate_user(
         ));
     }
     if let Some(secret_envelope) = &user.totp_secret {
+        let totp_key = format!("login_totp:{}", user.id);
+        let code_given = totp_code.is_some_and(|c| !c.trim().is_empty());
+        if code_given {
+            check_rl(ctx, &totp_key, LOGIN_TOTP_LIMIT, LOGIN_TOTP_WINDOW_S).await?;
+        }
         let secret = decrypt_totp_secret(ctx, secret_envelope)?;
         let step = verify_totp_step(&secret, totp_code.unwrap_or(""), utc_now().timestamp());
         let Some(step) = step else {
+            if !code_given {
+                // Correct password, second factor still to come: this
+                // is the normal first step of a 2FA login, not a guess.
+                ctx.state.limiter.refund(&rl_key).await;
+            }
             return Err(ApiError::with_details(
                 StatusCode::UNAUTHORIZED,
                 "requires_2fa",
@@ -384,8 +427,12 @@ pub async fn authenticate_user(
             ));
         };
         claim_totp_step(ctx.db, &user, step, 401).await?;
+        if code_given {
+            ctx.state.limiter.reset(&totp_key).await;
+        }
     }
-    ctx.state.limiter.reset(&rl_key).await;
+    ctx.state.limiter.reset(&id_key).await;
+    ctx.state.limiter.refund(&rl_key).await;
     Ok(user)
 }
 

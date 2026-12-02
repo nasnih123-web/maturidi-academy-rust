@@ -68,14 +68,15 @@ use crate::{
 /// `http_error` handler, so the body is
 /// `{"error": {"code": "http_error", "message": "Not Found",
 /// "details": {}}, "request_id": "<uuid>"}` — NOT FastAPI's default
-/// `{"detail": "Not Found"}`. `request_id` is fresh per response,
-/// like Python's when no request-id middleware set one.
+/// `{"detail": "Not Found"}`. `request_id` is the request's
+/// `X-Request-ID` (see `http_layers`), like Python's request-id
+/// middleware.
 fn http_error_envelope(status: StatusCode, message: &str) -> Response {
     (
         status,
         Json(json!({
             "error": {"code": "http_error", "message": message, "details": {}},
-            "request_id": Uuid::new_v4().to_string(),
+            "request_id": crate::errors::current_request_id(),
         })),
     )
         .into_response()
@@ -687,12 +688,32 @@ async fn forward_to_sidecar(
         .client
         .request(parts.method.clone(), &url)
         .timeout(sidecar_timeout(&state.config, route));
+    // Header hygiene (audit H-6): hop-by-hop headers (Connection,
+    // Keep-Alive, TE, Trailer, Transfer-Encoding, Upgrade, Proxy-*, and
+    // anything `Connection` lists) describe the client's connection,
+    // not this request — the body is now a fixed buffer, so a forwarded
+    // `Transfer-Encoding: chunked` next to reqwest's real length is a
+    // smuggling-shaped request. `Content-Length` is recomputed by
+    // reqwest. Client-sent forwarding headers are dropped and
+    // re-set from the verified client IP, so the sidecar's per-IP
+    // quotas cannot be keyed on an attacker-chosen address.
+    let listed = crate::net::connection_listed(&parts.headers);
     for (name, value) in parts.headers.iter() {
-        if name == header::HOST {
+        if crate::net::strip_from_upstream_request(name, &listed) {
             continue;
         }
         request = request.header(name, value);
     }
+    let peer = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    if let Some(ip) = crate::net::client_ip(&parts.headers, peer, &state.config.trusted_proxies) {
+        request = request.header("x-forwarded-for", ip.clone());
+        request = request.header("x-real-ip", ip);
+    }
+    let proto = forwarded_proto(&parts, peer, &state.config.trusted_proxies);
+    request = request.header("x-forwarded-proto", proto);
     let upstream = match request.body(bytes).send().await {
         Ok(r) => r,
         Err(_) => return sidecar_unavailable(route.code),
@@ -700,11 +721,9 @@ async fn forward_to_sidecar(
     let status = upstream.status();
     let headers = upstream.headers().clone();
     let mut builder = Response::builder().status(status);
+    let listed = crate::net::connection_listed(&headers);
     for (name, value) in headers.iter() {
-        if name == header::CONTENT_LENGTH
-            || name == header::TRANSFER_ENCODING
-            || name == header::CONNECTION
-        {
+        if crate::net::strip_from_downstream_response(name, &listed) {
             continue;
         }
         builder = builder.header(name, value);
@@ -712,6 +731,27 @@ async fn forward_to_sidecar(
     builder
         .body(Body::from_stream(upstream.bytes_stream()))
         .unwrap_or_else(|_| sidecar_unavailable(route.code))
+}
+
+/// `X-Forwarded-Proto` for the sidecar: the client's value only when
+/// it came through a trusted proxy, otherwise `http` (the scheme this
+/// listener speaks).
+fn forwarded_proto(
+    parts: &axum::http::request::Parts,
+    peer: Option<std::net::SocketAddr>,
+    trusted: &crate::net::TrustedProxies,
+) -> &'static str {
+    let via_trusted = trusted.hops() > 0 || peer.is_some_and(|p| trusted.is_trusted(&p.ip()));
+    let claimed = parts
+        .headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .map(|v| v.trim().to_ascii_lowercase());
+    match (via_trusted, claimed.as_deref()) {
+        (true, Some("https")) => "https",
+        _ => "http",
+    }
 }
 
 enum CappedRead {

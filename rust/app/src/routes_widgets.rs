@@ -23,9 +23,8 @@
 //!
 //! The widget CORS wildcard (`WidgetCorsMiddleware` in Python —
 //! `Access-Control-Allow-Origin: *` on `/api/v1/widgets/*`, no
-//! credentials, OPTIONS → 204) is middleware, not a route: it is NOT
-//! implemented in the Rust binary — see the ADR draft in the wave
-//! report (deploy-layer concern).
+//! credentials, OPTIONS → 204) is middleware, not a route: it lives in
+//! `http_layers::widget_cors` (security hardening).
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};

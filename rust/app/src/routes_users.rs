@@ -33,6 +33,7 @@ use crate::{
     countries::{country_iso_from_phone, is_valid_country_code},
     db::{new_id, utc_now, Arg, Db, IntoArg},
     errors::{ApiError, ApiResult},
+    net::PeerAddr,
     settings::{get_setting, get_typed_setting},
     storage,
     upload_scan::{scan_upload, ScanAudit},
@@ -225,11 +226,15 @@ async fn authed(state: &AppState, headers: &HeaderMap, path: &str) -> Result<Aut
     authenticate(state, headers, path).await
 }
 
-fn client_ip_ua(headers: &HeaderMap) -> (Option<String>, Option<String>) {
-    let ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or("").trim().to_string());
+/// Audit-row IP + UA. The IP goes through the shared trusted-proxy
+/// helper (audit H-1: this used to read the client-controlled left
+/// `X-Forwarded-For` entry with no peer check at all).
+fn client_ip_ua(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: PeerAddr,
+) -> (Option<String>, Option<String>) {
+    let ip = crate::authn::client_ip(headers, peer.0, &state.config.trusted_proxies);
     let ua = headers
         .get(axum::http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -245,6 +250,7 @@ pub async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
 
 pub async fn update_me(
     State(state): State<AppState>,
+    peer: PeerAddr,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
@@ -371,7 +377,7 @@ pub async fn update_me(
         json!({ "fields": changed }),
     )
     .await?;
-    let (ip, ua) = client_ip_ua(&headers);
+    let (ip, ua) = client_ip_ua(&state, &headers, peer);
     log_audit(
         db,
         Some(user.id),
@@ -402,6 +408,7 @@ fn sniff_avatar_image(data: &[u8]) -> Option<(&'static str, &'static str)> {
 
 pub async fn upload_avatar(
     State(state): State<AppState>,
+    peer: PeerAddr,
     headers: HeaderMap,
     mut multipart: axum::extract::Multipart,
 ) -> ApiResult<Json<Value>> {
@@ -445,7 +452,7 @@ pub async fn upload_avatar(
     // ADR-051 scan first, then the magic-byte sniff — the same order
     // as Python's `scan_upload_or_reject` (ADR-164). A hit is 422
     // `file_infected`; clean bytes proceed to storage.
-    let (ip, ua) = client_ip_ua(&headers);
+    let (ip, ua) = client_ip_ua(&state, &headers, peer);
     scan_upload(
         db,
         &state.config,
@@ -559,6 +566,7 @@ pub async fn list_sessions(
 
 pub async fn revoke_session(
     State(state): State<AppState>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Path(session_id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
@@ -596,7 +604,7 @@ pub async fn revoke_session(
         json!({ "session_id": session_id.to_string() }),
     )
     .await?;
-    let (ip, _) = client_ip_ua(&headers);
+    let (ip, _) = client_ip_ua(&state, &headers, peer);
     log_audit(
         db,
         Some(ctx.user.id),
@@ -813,6 +821,7 @@ pub async fn export_data(
 
 pub async fn delete_me(
     State(state): State<AppState>,
+    peer: PeerAddr,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let ctx = authed(&state, &headers, "/api/v1/users/me").await?;
@@ -837,7 +846,7 @@ pub async fn delete_me(
     )
     .await?;
     emit_event(db, "user", &user.id.to_string(), "user.deleted", json!({})).await?;
-    let (ip, ua) = client_ip_ua(&headers);
+    let (ip, ua) = client_ip_ua(&state, &headers, peer);
     log_audit(
         db,
         Some(user.id),
