@@ -1,0 +1,30 @@
+{
+  "case": "port-06 library permanent delete (original PR #196, ADR-180)",
+  "description": "DELETE /api/v1/admin/library/items/{id}/permanent (library.manage). Not archived -> 409 item_not_archived (details.workflow_status). Archived -> 200 with the item as it was; versions, AI chunks and the row are deleted, religious_places.video_360_id nulled, FK-cascade tables cleared by Postgres, storage objects removed best-effort unless still referenced. A second call -> 404.",
+  "steps": [
+    {
+      "method": "DELETE",
+      "path": "/api/v1/admin/library/items/{published_id}/permanent",
+      "auth": "library.manage",
+      "expected_status": 409,
+      "expected": {
+        "error_code": "item_not_archived"
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/admin/library/items/{id}",
+      "auth": "library.manage",
+      "expected_status": 200,
+      "expected": {
+        "workflow_status": "archived"
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/admin/library/items/{id}/permanent",
+      "auth": "library.manage",
+      "expected_status": 200
+    }
+  ]
+}

@@ -162,8 +162,8 @@ bash scripts/cutover.sh --env-file /path/to/new-project.env
 
 | | A) خالی + alembic + seed | B) ری‌استور بک‌آپِ DB زنده |
 |---|---|---|
-| دستور | از checkout ریپوی **اصلی** روی شاخهٔ `rust-base` (شامل PRهای #193 و #194)، با `DATABASE_URL` اشاره به DB **جدید**: `alembic upgrade head` — این دستور دقیقاً در `docs/ops/railway-deployment.md` ریپوی اصلی مستند است (یا از `railway run --service api alembic upgrade head`) | بک‌آپِ DB زنده را روی DB جدید ری‌استور کنید (روش ری‌استور به ابزار بک‌آپ شما بستگی دارد؛ در این سند دستور آن نیست) |
-| Head مورد انتظار | `f2a3b4c5d6e7` — ۵۰ revision، روی checkout موجود تأیید شده (۲۰۲۶-۱۱-۲۲). اسکریپت دقیقاً همین مقدار را در جدول `alembic_version` چک می‌کند. اگر base جلو رفت، اول `alembic heads` را دوباره چک کنید. | بعد از ری‌استور هم `alembic_version` باید همان head باشد؛ اسکریپت چک می‌کند |
+| دستور | از checkout ریپوی **اصلی** روی کامیت قفل‌شده `6a2edbd` (main اصلی، merge PR #205؛ ADR-185)، با `DATABASE_URL` اشاره به DB **جدید**: `alembic upgrade head` — این دستور دقیقاً در `docs/ops/railway-deployment.md` ریپوی اصلی مستند است (یا از `railway run --service api alembic upgrade head`) | بک‌آپِ DB زنده را روی DB جدید ری‌استور کنید (روش ری‌استور به ابزار بک‌آپ شما بستگی دارد؛ در این سند دستور آن نیست) |
+| Head مورد انتظار | `0f64b32a1eae` — ۵۴ revision، روی main اصلی `6a2edbd` تأیید شده (۲۰۲۶-۱۲-۰۲). اسکریپت دقیقاً همین مقدار را در جدول `alembic_version` چک می‌کند. اگر base جلو رفت، اول `alembic heads` را دوباره چک کنید. | بعد از ری‌استور هم `alembic_version` باید همان head باشد؛ اسکریپت چک می‌کند |
 | داده | خالی؛ ادمین اول با seed ساخته می‌شود (پایین) | همهٔ کاربران/محتواها/تنظیمات زنده کپی می‌شوند |
 | Secretها | می‌توانید secretهای تازه بسازید | **باید** همان `JWT_SECRET` و `ENCRYPTION_KEY` (+ `ENCRYPTION_KEY_VERSION` / `ENCRYPTION_KEYS`) و `STORAGE_SIGNING_SECRET` زنده را کپی کنید؛ وگرنه sessionها و تنظیماتِ رمزنگاری‌شدهٔ موجود خوانده نمی‌شوند |
 | فایل‌ها | — | ⚠️ فایل‌های `./storage` (رسیدها، آواتارها، مدیای کتابخانه، PDF گواهی‌ها) با ری‌استور DB **نمی‌آیند**؛ جداگانه باید کپی شوند (و روی Volume بنشینند، §۳) |
@@ -359,7 +359,7 @@ curl -s $API/api/v1/widgets/ayah-of-day            # نیاز به X-API-Key ی�
 3. **ایمیل/پیامک** (§۵.۳) — هیچ مسیرِ تأییدشده‌ای برای رساندن ایمیل تأیید/ریست در استقرار راست نیست؛ تصمیم لازم است.
 4. **CORS ویجت در لایهٔ deploy** (ADR-121، §۳) — پیکربندیِ تأییدشده‌ای نیست.
 5. **‏`/ws/events` از پشت باینری راست** (ADR-135) — بومی است و مستقیم تست می‌شود؛ رفتارش از پشت reverse proxy هنوز جداگانه تست نشده است.
-6. **Head دقیق alembic در لحظهٔ کات‌اور** — ‏`f2a3b4c5d6e7` روی checkout موجود تأیید شد؛ اگر base جلو رفت، `alembic heads` را دوباره بگیرید.
+6. **Head دقیق alembic در لحظهٔ کات‌اور** — ‏`0f64b32a1eae` روی main اصلی `6a2edbd` تأیید شد؛ اگر base جلو رفت، `alembic heads` را دوباره بگیرید.
 7. **دستورهای Railway CLI** — به‌جز `railway run --service api alembic upgrade head` که در `docs/ops/railway-deployment.md` ریپوی اصلی مستند است، دستور CLI دیگری از روی منبع تأییدشده به کار نرفته؛ این راهنما عمداً قدم‌های داشبوردی می‌گوید.
 8. **اندازهٔ Volume برای `./storage`** — حجم فایل‌های زنده (که بخشی از آن‌ها پیش‌تر از دست رفته) اندازه‌گیری نشده؛ قبل از سفارش Volume برآورد کنید.
 9. **مقیاس‌پذیری replica** — فعلاً ۱ replica فرض شده (§۳)؛ چند replica یعنی چند حافظهٔ quota/کشِ جدا.

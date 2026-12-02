@@ -4,9 +4,9 @@ Rust rewrite of the Maturidi Academy API server.
 
 - **Original:** `nasnih123-web/maturidi-academy` — FastAPI (Python) + Next.js + CRM + mobile + desktop.
 - **This repo:** backend API only, in Rust (Axum + Tokio + SQLx + Postgres). Web / CRM / mobile stay as they are for now and keep calling the same API.
-- **Base (locked):** original `main` at `9154d17` (merge #192) + PR #193 (player design 1) + PR #194 (CRM subtitle cue editor), merged cleanly with no conflicts into local branch `rust-base` in the original repo. **Locked migration base SHA: `5d1cb02bf7665ad04cf13e32360759de47443ff8`** (merge of PR #194; parents `c414abb` + `e22b71d`; verified 2026-11-22). The base does not move: any later original-repo change is out of scope unless a new decision re-locks it.
+- **Base (locked, re-locked 2026-12-02 by ADR-185):** original `main` at `6a2edbd28dac5236a9666baadd240dd884e3ef9d` (merge of PR #205 — Quran children section), tree `282020a9bfb6f3bc60aff73b07cfc8c18c773846`, Alembic single head `0f64b32a1eae` (54 revisions; 125 public tables = 124 app + `alembic_version`). This is a pushed commit, so CI checks it out by SHA directly. It replaces the earlier lock (main `9154d17` + PRs #193/#194, never-pushed merge `5d1cb02`, head `f2a3b4c5d6e7`); the original API deltas in between (PRs #195/#196/#197/#205) are ported — see `rust/MAP.md` "Original-main sync". The base moves only by a new ADR.
 - **Method:** [rust-anything](https://github.com/erkamyaman/rust-anything) 3.1.0 — record the original's behaviour, port one piece at a time, prove each piece with `app record` / `app replay` and `gate`. See `rust/MAP.md` and `rust/DECISIONS.md`.
-- **Status:** Wave 8 (lift) done — the full API is pure Rust (471 route+method combos served: 463 native + 8 explicit sidecar-contract routes), the catch-all proxy is gone, and the whole app-cases replay passes locally. Nothing is deployed yet. The live project is untouched, and any future deploy would be on a new Railway server, fully separate (see `scripts/cutover.sh` + `scripts/cutover-README.md`).
+- **Status:** Wave 8 (lift) done — the full API is pure Rust (487 route+method combos served since the original-main sync: 478 native + 9 sidecar-contract routes — the 8 HTTP ones plus the hifz live-stream WebSocket, now relayed to the sidecar, ADR-183), the catch-all proxy is gone, and the whole app-cases replay passes locally. Nothing is deployed yet. The live project is untouched, and any future deploy would be on a new Railway server, fully separate (see `scripts/cutover.sh` + `scripts/cutover-README.md`).
 - **Wave 9 (Production Readiness, in progress):** PR-1 architecture + cutover reconciliation (merged as PR #1), PR-2 CI + build verification (merged as PR #2), PR-3 production blockers (in progress), PR-4 staging deploy on a NEW Railway project. Standing rules for Wave 9: **UIs (web, CRM, mobile, desktop) stay TypeScript — no Rust UI rewrite**; the live project, its domains/DNS and its database are never touched; every change goes in an independent PR with tests and docs; a PR is never declared complete on SQLite tests alone. What still blocks cutover is registered in **`rust/RELEASE_BLOCKERS.md`** (ADR-163) — an entry leaves that list only when its unblock condition is proven.
 
 ## CI
@@ -27,10 +27,10 @@ run blocks the PR — branch protection requires the checks `rust`,
   service (`redis:7-alpine`, `REDIS_URL` set only in this job).
 - **`docker`** — first-ever build of the repo `Dockerfile` (no push),
   then a syft SBOM (SPDX JSON) uploaded as artifact `sbom`.
-- **`alembic`** — checks out the original repo at the locked base SHA
-  (read-only), runs `scripts/alembic-check.sh`: single Alembic head,
+- **`alembic`** — checks out the original repo directly at the locked
+  base SHA `6a2edbd` (read-only; no PR merge steps since ADR-185), runs `scripts/alembic-check.sh`: single Alembic head,
   `alembic upgrade head` on a real pgvector Postgres, schema
-  verification, and the Rust binary's `/ready` against the migrated
+  verification (head `0f64b32a1eae`, 125 tables), and the Rust binary's `/ready` against the migrated
   schema. The same script runs locally.
 
 Local verification mirrors CI: `cargo fmt --all -- --check`,

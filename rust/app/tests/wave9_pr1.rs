@@ -254,7 +254,7 @@ async fn preflight_metrics_and_openapi() {
         .values()
         .map(|v| v.as_object().map(|o| o.len()).unwrap_or(0))
         .sum();
-    assert_eq!(combos, 471, "openapi route+method combos");
+    assert_eq!(combos, 487, "openapi route+method combos");
     assert!(paths["/api/v1/fatwa/ask"].is_object());
     assert!(paths["/ws/events"].is_object());
 }
@@ -355,7 +355,7 @@ async fn wave9_pr1_pg_smoke() {
         .values()
         .map(|v| v.as_object().map(|o| o.len()).unwrap_or(0))
         .sum();
-    assert_eq!(combos, 471, "openapi route+method combos on Postgres");
+    assert_eq!(combos, 487, "openapi route+method combos on Postgres");
     let (status, body) = env
         .call(req(Method::GET, "/__cutover_unknown_path__", None))
         .await;

@@ -1,0 +1,63 @@
+{
+  "case": "port-02 children CRM questions (ADR-182)",
+  "description": "Create (mcq / matching, payload validated -> 422 invalid_payload), list (?surah=), PATCH payload / is_active, DELETE = soft delete (is_active false). Unknown id -> 404 question_not_found. All need platform.settings (else 403).",
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/api/v1/admin/quran/children/questions",
+      "auth": "platform.settings",
+      "body": {
+        "surah": 1,
+        "question_type": "matching",
+        "payload": {
+          "pairs": [
+            {
+              "word": "رب",
+              "meaning": {
+                "fa": "پروردگار"
+              }
+            },
+            {
+              "word": "يوم",
+              "meaning": {
+                "fa": "روز"
+              }
+            }
+          ]
+        }
+      },
+      "expected_status": 200,
+      "expected": {
+        "source": "crm",
+        "is_active": true
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/admin/quran/children/questions?surah=1",
+      "auth": "platform.settings",
+      "expected_status": 200
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/admin/quran/children/questions/{question_id}",
+      "auth": "platform.settings",
+      "body": {
+        "is_active": false
+      },
+      "expected_status": 200,
+      "expected": {
+        "is_active": false
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/admin/quran/children/questions/{question_id}",
+      "auth": "platform.settings",
+      "expected_status": 200,
+      "expected": {
+        "ok": true
+      }
+    }
+  ]
+}

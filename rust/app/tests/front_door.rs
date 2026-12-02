@@ -267,12 +267,14 @@ async fn openapi_json_lists_registered_routes() {
     // An unknown path is not a route.
     assert!(!paths.contains_key("/no/such/route"));
     // The generated spec covers every registered route+method combo:
-    // 440 pre-lift native + 5 new native + 8 sidecar + 18 projects = 471.
+    // 440 pre-lift native + 5 new native + 8 sidecar + 18 projects = 471;
+    // + 15 children (original PR #205) + 1 library permanent delete
+    // (original PR #195) = 487.
     let combos: usize = paths
         .values()
         .map(|v| v.as_object().map(|o| o.len()).unwrap_or(0))
         .sum();
-    assert_eq!(combos, 471, "openapi route+method combos");
+    assert_eq!(combos, 487, "openapi route+method combos");
 }
 
 /// With `SIDECAR_URL` unset, each sidecar-contract route answers an

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Wave 9 PR-2 — locked-base Alembic check (ADR-151).
+# Wave 9 PR-2 — locked-base Alembic check (ADR-151; re-locked by ADR-185).
 #
 # Verifies, against a real Postgres, that the ORIGINAL repo at the locked
 # migration base (tree hash in LOCKED_TREE) has a single Alembic head, that
@@ -11,10 +11,14 @@
 #   bash scripts/alembic-check.sh
 #
 # Inputs (all have defaults for a local run; CI sets them explicitly):
-#   LOCKED_TREE       tree hash of the locked base (default: the PR-1 value)
-#                     The merge commit SHA is NOT used: it was created locally
-#                     and never pushed, so GitHub cannot check it out (ADR-155).
-#   ALEMBIC_HEAD      expected single head (default f2a3b4c5d6e7)
+#   LOCKED_COMMIT     full SHA of the locked base (default: original main
+#                     6a2edbd28dac5236a9666baadd240dd884e3ef9d, merge of PR
+#                     #205 — ADR-185). When the checkout HEAD is this commit
+#                     it is accepted; the tree hash is checked either way.
+#   LOCKED_TREE       tree hash of the locked base (default
+#                     282020a9bfb6f3bc60aff73b07cfc8c18c773846)
+#   ALEMBIC_HEAD      expected single head (default 0f64b32a1eae)
+#   (Same keys and values as scripts/locked-base.env on the docs branch.)
 #   DATABASE_URL      asyncpg URL for Alembic
 #                     (default postgresql+asyncpg://postgres:postgres@localhost:5432/alembic_check)
 #   RUST_DATABASE_URL postgres:// URL for the Rust binary
@@ -37,8 +41,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-LOCKED_TREE="${LOCKED_TREE:-73422149c202d8b4e0a4a1c0bcc8dba3f79239f0}"
-ALEMBIC_HEAD="${ALEMBIC_HEAD:-f2a3b4c5d6e7}"
+LOCKED_COMMIT="${LOCKED_COMMIT:-6a2edbd28dac5236a9666baadd240dd884e3ef9d}"
+LOCKED_TREE="${LOCKED_TREE:-282020a9bfb6f3bc60aff73b07cfc8c18c773846}"
+ALEMBIC_HEAD="${ALEMBIC_HEAD:-0f64b32a1eae}"
 DATABASE_URL="${DATABASE_URL:-postgresql+asyncpg://postgres:postgres@localhost:5432/alembic_check}"
 RUST_DATABASE_URL="${RUST_DATABASE_URL:-postgres://postgres:postgres@localhost:5432/alembic_check}"
 ALEMBIC_CHECK_PORT="${ALEMBIC_CHECK_PORT:-18080}"
@@ -58,19 +63,22 @@ for cmd in python3 cargo curl git; do
 done
 
 # 1. The checkout is exactly the locked base — never a moving target.
-# Identity is proven by TREE hash, not commit SHA: the locked-base merge
-# commit 5d1cb02 was created locally and never pushed to the original repo
-# (the original repo is never written to), so GitHub cannot check it out
-# by SHA. CI recreates the base by merging PR #193 + #194 onto main
-# (ADR-155); a merge of the same parents is content-identical, so its
-# tree hash must equal the locked base's tree hash.
-LOCKED_TREE="${LOCKED_TREE:-73422149c202d8b4e0a4a1c0bcc8dba3f79239f0}"
+# Since ADR-185 the locked base is a pushed commit of the original repo
+# (main 6a2edbd, merge of PR #205), so CI checks it out by SHA directly;
+# the PR #193/#194 merge recreation (ADR-155) is gone. Identity is still
+# proven by TREE hash too, so a local checkout with the same content
+# (e.g. a rebased clone) is accepted and a wrong one fails.
+head="$(git -C "$ORIGINAL_DIR" rev-parse HEAD)"
 tree="$(git -C "$ORIGINAL_DIR" rev-parse "HEAD^{tree}")"
 if [ "$tree" != "$LOCKED_TREE" ]; then
-    echo "alembic-check: original checkout tree $tree != locked base tree $LOCKED_TREE" >&2
+    echo "alembic-check: original checkout tree $tree (HEAD $head) != locked base tree $LOCKED_TREE" >&2
     exit 1
 fi
-echo "alembic-check: original checkout matches the locked base tree ($tree)"
+if [ "$head" = "$LOCKED_COMMIT" ]; then
+    echo "alembic-check: original checkout is the locked commit $head (tree $tree)"
+else
+    echo "alembic-check: original checkout HEAD $head is not $LOCKED_COMMIT but its tree matches the locked base ($tree)"
+fi
 
 # 2. Minimal Python env. Pins are copied from the original
 # apps/api/requirements.txt — nothing else is needed to import env.py
@@ -96,8 +104,9 @@ echo "alembic-check: single head $ALEMBIC_HEAD confirmed"
 "$VENV_DIR/bin/alembic" upgrade head
 
 # 4. Verify the migrated schema: version row, both extensions (created
-# by migration e2b3c4d5f6a7), and the table count — 120 = 119 app tables
-# (the same 119 as the Rust TEST_SCHEMA, ADR-148) + alembic_version.
+# by migration e2b3c4d5f6a7), and the table count — 125 = 124 app tables
+# (the same 124 as the Rust TEST_SCHEMA: ADR-148's 119 + hifz_dispute_feedback
+# + the 4 children tables, ADR-181/171) + alembic_version.
 ALEMBIC_HEAD="$ALEMBIC_HEAD" "$VENV_DIR/bin/python" - <<'PYEOF'
 import asyncio
 import os
@@ -129,14 +138,14 @@ async def main() -> None:
         errors.append(f"alembic_version is {version!r}, expected {head!r}")
     if exts != {"vector", "pg_trgm"}:
         errors.append(f"extensions present are {sorted(exts)}, expected ['pg_trgm', 'vector']")
-    if tables != 120:
-        errors.append(f"public tables: {tables}, expected 120 (119 app + alembic_version)")
+    if tables != 125:
+        errors.append(f"public tables: {tables}, expected 125 (124 app + alembic_version)")
     if errors:
         print("alembic-check: migrated-schema verification failed:", file=sys.stderr)
         for e in errors:
             print(f"  - {e}", file=sys.stderr)
         sys.exit(1)
-    print(f"alembic-check: schema verified (head {version}, extensions vector+pg_trgm, 120 tables)")
+    print(f"alembic-check: schema verified (head {version}, extensions vector+pg_trgm, 125 tables)")
 
 
 asyncio.run(main())

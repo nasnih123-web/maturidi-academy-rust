@@ -17,8 +17,9 @@
 #   - It does NOT apply the schema. The Rust binary has NO migrations
 #     (no sqlx migrate, no alembic in this repo). The production schema
 #     comes from the ORIGINAL repo's alembic history
-#     (apps/api/alembic, head f2a3b4c5d6e7, 50 revisions, verified
-#     2026-11-22 on the rust-base checkout) run against the NEW
+#     (apps/api/alembic, head 0f64b32a1eae, 54 revisions, verified
+#     2026-12-02 on original main 6a2edbd28dac5236a9666baadd240dd884e3ef9d,
+#     ADR-185) run against the NEW
 #     database, or from a restore of a backup of the live database.
 #     This script only CHECKS that the schema is there and fails
 #     loudly if it is not.
@@ -87,9 +88,10 @@
 #     routes_quran}.rs `include_str!("../data/quran/...")` — the files
 #     are compiled INTO the binary, so this step validates the source
 #     tree the binary was built from.
-#   - Schema: original repo apps/api/alembic (50 revisions, one
-#     linear chain, head f2a3b4c5d6e7 — re-verified 2026-11-22 on the
-#     locked rust-base checkout, ADR-148); extensions `vector` +
+#   - Schema: original repo apps/api/alembic (54 revisions, one
+#     linear chain, head 0f64b32a1eae — verified 2026-12-02 on the
+#     locked base, original main 6a2edbd, ADR-185; tree
+#     282020a9bfb6f3bc60aff73b07cfc8c18c773846); extensions `vector` +
 #     `pg_trgm` from alembic/versions/e2b3c4d5f6a7_audit_b03_pgvector.py.
 #
 set -euo pipefail
@@ -364,7 +366,7 @@ say "Step 2 — Postgres connectivity (read-only probes)"
 if [ "$DRY_RUN" -eq 1 ]; then
     say "  [dry-run] Would run (read-only): psql SELECT 1; SELECT version();"
     say "            pg_extension check for vector + pg_trgm;"
-    say "            alembic_version check (expect f2a3b4c5d6e7);"
+    say "            alembic_version check (expect 0f64b32a1eae);"
     say "            information_schema check for ~30 core tables;"
     say "            domain_events outbox counts (pending / dead-letter)."
     say "  [dry-run] Would also PING Redis (redis-cli, or a python3 RESP PING"
@@ -431,10 +433,10 @@ fi
 say ""
 say "Step 4 — Schema check (the Rust binary has NO migrations)"
 say "  Expected: original-repo alembic history applied to the NEW database"
-say "  (head f2a3b4c5d6e7, 50 revisions). TEST_SCHEMA in rust/app/src/db.rs"
+say "  (head 0f64b32a1eae, 54 revisions, original main 6a2edbd). TEST_SCHEMA in rust/app/src/db.rs"
 say "  is TEST-ONLY (sqlite in-memory) and is never applied to production."
 if [ "$DRY_RUN" -eq 1 ]; then
-    say "  [dry-run] Would check alembic_version.version_num = f2a3b4c5d6e7 and the"
+    say "  [dry-run] Would check alembic_version.version_num = 0f64b32a1eae and the"
     say "            presence of the core tables listed below (information_schema)."
 else
     if is_unset "${DATABASE_URL:-}" || ! command -v psql >/dev/null 2>&1; then
@@ -458,16 +460,18 @@ else
         # Alembic head.
         ALEM_VERSION="$(psql "$DATABASE_URL" -tA -c "SELECT version_num FROM alembic_version" 2>/dev/null || true)"
         if [ -z "$ALEM_VERSION" ]; then
-            hard "alembic_version table is missing or unreadable — the schema has NOT been applied. Apply it first: from the ORIGINAL repo checkout (rust-base) run: alembic upgrade head  (against the NEW database only), or restore a backup of the live database. See README §4."
-        elif [ "$ALEM_VERSION" = "f2a3b4c5d6e7" ]; then
-            ok "alembic_version = f2a3b4c5d6e7 (expected head)"
+            hard "alembic_version table is missing or unreadable — the schema has NOT been applied. Apply it first: from the ORIGINAL repo checkout at 6a2edbd run: alembic upgrade head  (against the NEW database only), or restore a backup of the live database. See README §4."
+        elif [ "$ALEM_VERSION" = "0f64b32a1eae" ]; then
+            ok "alembic_version = 0f64b32a1eae (expected head)"
         else
-            hard "alembic_version = $ALEM_VERSION, expected f2a3b4c5d6e7 — the schema is at a different revision. Run 'alembic upgrade head' from the rust-base checkout (or re-check the head if the base moved)."
+            hard "alembic_version = $ALEM_VERSION, expected 0f64b32a1eae — the schema is at a different revision. Run 'alembic upgrade head' from the original checkout at 6a2edbd (or re-check the head if the base moved)."
         fi
         # Core tables the Rust binary reads/writes (subset of TEST_SCHEMA's
-        # 119 tables — one per module family, enough to catch a missing/partial
-        # schema; a full 119-table diff belongs in CI, not in this script).
-        CORE_TABLES="users sessions refresh_tokens platform_settings domain_events audit_logs roles permissions api_keys home_sections articles article_categories fiqh_topics fiqh_knowledge_chunks ingestion_runs library_items item_subtitles courses lessons certificates payment_intents donations hifz_attempts hifz_tests social_posts sync_changelog telegram_published religious_places user_devices notifications"
+        # 124 tables — one per module family, enough to catch a missing/partial
+        # schema; a full 124-table diff belongs in CI, not in this script).
+        # hifz_dispute_feedback + children_progress prove the two newest
+        # migrations (0bbafe04a61a, 0f64b32a1eae) are applied.
+        CORE_TABLES="users sessions refresh_tokens platform_settings domain_events audit_logs roles permissions api_keys home_sections articles article_categories fiqh_topics fiqh_knowledge_chunks ingestion_runs library_items item_subtitles courses lessons certificates payment_intents donations hifz_attempts hifz_tests social_posts sync_changelog telegram_published religious_places user_devices notifications hifz_dispute_feedback children_progress"
         MISSING=""
         for t in $CORE_TABLES; do
             EXISTS="$(psql "$DATABASE_URL" -tA -c "SELECT to_regclass('public.$t')" 2>/dev/null || true)"
@@ -700,7 +704,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     say "  [dry-run]   GET \$RUST_API_URL/ready -> 200 {status: ready, db: ok}"
     say "  [dry-run]   GET \$RUST_API_URL/api/v1/health -> 200, media_tools.ready false"
     say "  [dry-run]   GET \$RUST_API_URL/metrics -> 200 text/plain, has http_requests_total"
-    say "  [dry-run]   GET \$RUST_API_URL/openapi.json -> 200, has 471 route+method combos"
+    say "  [dry-run]   GET \$RUST_API_URL/openapi.json -> 200, has 487 route+method combos"
     say "  [dry-run]   GET \$RUST_API_URL/static/__cutover_probe__ -> 404"
     say "  [dry-run]   GET \$RUST_API_URL/docs -> 404 (dev-only in Python too)"
     say "  [dry-run]   GET \$RUST_API_URL/__cutover_unknown_path__ -> 404 http_error envelope"
@@ -746,7 +750,7 @@ else
         else
             hard "GET /metrics -> ${METRICS_CODE:-000} (expected 200 with http_requests_total)"
         fi
-        # --- /openapi.json (generated from the live router: 471 combos) ---
+        # --- /openapi.json (generated from the live router: 487 combos) ---
         OPENAPI_BODY="$(curl --max-time 10 -s "$API/openapi.json" 2>/dev/null || true)"
         OPENAPI_CODE="$(curl --max-time 10 -s -o /dev/null -w '%{http_code}' "$API/openapi.json" 2>/dev/null || echo 000)"
         if [ "$OPENAPI_CODE" = "200" ] && printf '%s' "$OPENAPI_BODY" | grep -q '"/api/v1/fatwa/ask"'; then

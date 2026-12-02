@@ -1,0 +1,37 @@
+{
+  "case": "port-04 children progress + dashboard (ADR-182)",
+  "description": "POST progress/listen {surah,last_ayah} (last_ayah > surah ayahs -> 422 ayah_out_of_range) keeps listened_ayahs = max; GET progress lists rows by surah; GET dashboard: total_stars, learned_count, streak_current/best (UTC days), goal 3 surahs/day, 7-day week strip, weak_surahs (<=5), continue_surah, 30 juz_progress rows (done/current/started/locked).",
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/api/v1/quran/children/progress/listen",
+      "auth": "user",
+      "body": {
+        "surah": 114,
+        "last_ayah": 3
+      },
+      "expected_status": 200,
+      "expected": {
+        "listened_ayahs": 3,
+        "status": "learning"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/quran/children/progress",
+      "auth": "user",
+      "expected_status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/quran/children/dashboard",
+      "auth": "user",
+      "expected_status": 200,
+      "expected": {
+        "goal_surahs": 3,
+        "juz_progress_len": 30,
+        "week_len": 7
+      }
+    }
+  ]
+}
