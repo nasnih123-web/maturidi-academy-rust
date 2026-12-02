@@ -343,6 +343,9 @@ jobs:
           CORS_ALLOW_ORIGINS: https://web.example.org
           CAPTCHA_ENABLED: "false"
         run: |
+          # The step shell is `bash -e`: turn -e off so the exit code of
+          # cutover.sh is captured and judged below, not fatal on 2.
+          set +e
           set -uo pipefail
           run_cutover() {
             local name="$1"; shift
@@ -355,8 +358,8 @@ jobs:
               *) echo "cutover.sh $* returned NO-GO ($code)" >&2; return 1 ;;
             esac
           }
-          run_cutover cutover-env-only --env-only
-          run_cutover cutover-full
+          run_cutover cutover-env-only --env-only || exit 1
+          run_cutover cutover-full || exit 1
       - name: TEST_SCHEMA vs migrated schema (scripts/schema-diff.py)
         # Before the PG smokes: those truncate the migrated tables.
         run: |
