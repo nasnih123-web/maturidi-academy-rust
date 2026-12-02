@@ -1,0 +1,3 @@
+# Test binaries whose pg_smoke is KNOWN to fail on the migrated Alembic
+# schema (blocker #19, ADR-170). One binary name per line. Each entry is
+# real drift between TEST_SCHEMA and production — remove it once fixed.

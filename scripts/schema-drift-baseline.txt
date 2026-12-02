@@ -1,0 +1,4 @@
+# Known TEST_SCHEMA vs migrated-schema drift (blocker #19, ADR-170).
+# Written by: python3 scripts/schema-diff.py --write-baseline
+# Every line is a real difference still to fix — remove a line when
+# its drift is fixed (TEST_SCHEMA corrected, or the Rust code adapted).
