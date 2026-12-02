@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     audit::{emit_event, log_audit},
     authn::{load_user, must_enroll_2fa, UserRow},
-    crypto::{hash_token, token_urlsafe, verify_password},
+    crypto::{hash_token, token_urlsafe, verify_password_async},
     db::{new_id, utc_now, Arg, Db, IntoArg},
     errors::ApiError,
     jwt::{create_access_token, SCOPE_2FA_SETUP, SCOPE_FULL},
@@ -366,7 +366,7 @@ pub async fn authenticate_user(
             "ایمیل/شماره یا رمز عبور نادرست است",
         ));
     };
-    if !user.is_active || !verify_password(&user.password_hash, password) {
+    if !user.is_active || !verify_password_async(&user.password_hash, password).await {
         return Err(ApiError::unauthorized(
             "invalid_credentials",
             "ایمیل/شماره یا رمز عبور نادرست است",

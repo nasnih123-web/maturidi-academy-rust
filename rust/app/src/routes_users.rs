@@ -818,7 +818,7 @@ pub async fn delete_me(
     let ctx = authed(&state, &headers, "/api/v1/users/me").await?;
     let db = state.db_or_500()?;
     let user = &ctx.user;
-    let random_hash = crate::crypto::hash_password(&crate::crypto::token_urlsafe(32))?;
+    let random_hash = crate::crypto::hash_password_async(&crate::crypto::token_urlsafe(32)).await?;
     db.execute(
         "UPDATE users SET full_name = 'حساب حذف‌شده', email = NULL, phone = NULL, \
          password_hash = ?, totp_secret = NULL, avatar_media_id = NULL, date_of_birth = NULL, \

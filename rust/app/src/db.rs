@@ -393,14 +393,25 @@ impl Db {
             url.replace("sqlite+aiosqlite://", "sqlite://")
         };
         if normalized.starts_with("sqlite") {
+            // An in-memory sqlite database is private to its connection,
+            // so it must stay on exactly one connection. A file-backed
+            // sqlite database honours the same pool size as Postgres, so
+            // concurrency bugs are not hidden by a 1-connection pool.
+            let max = if normalized.contains(":memory:") {
+                1
+            } else {
+                pool_max_from_env()
+            };
             let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
+                .max_connections(max)
+                .acquire_timeout(pool_acquire_timeout())
                 .connect(&normalized)
                 .await?;
             Ok(Db::Sqlite(pool))
         } else if normalized.starts_with("postgres://") || normalized.starts_with("postgresql://") {
             let pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(5)
+                .max_connections(pool_max_from_env())
+                .acquire_timeout(pool_acquire_timeout())
                 .connect(&normalized)
                 .await?;
             Ok(Db::Pg(pool))
@@ -419,6 +430,39 @@ impl Db {
             .connect("sqlite::memory:")
             .await?;
         Ok(Db::Sqlite(pool))
+    }
+
+    /// File-backed sqlite pool with `max_connections` connections, in
+    /// WAL mode with a busy timeout, for concurrency tests: unlike the
+    /// in-memory pool it lets several requests hold connections at once,
+    /// so lost updates and double finalisation can actually race.
+    pub async fn sqlite_file(
+        path: &std::path::Path,
+        max_connections: u32,
+    ) -> Result<Self, sqlx::Error> {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::from_secs(30));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(max_connections.max(1))
+            .acquire_timeout(std::time::Duration::from_secs(30))
+            .connect_with(opts)
+            .await?;
+        Ok(Db::Sqlite(pool))
+    }
+
+    /// Begin a database transaction. Every statement run through the
+    /// returned `Tx` commits or rolls back together. On sqlite the
+    /// first statement inside a transaction should be a write, so the
+    /// write lock is taken up front (a deferred read-then-write upgrade
+    /// can fail with SQLITE_BUSY under concurrency).
+    pub async fn begin(&self) -> Result<Tx, ApiError> {
+        match self {
+            Db::Pg(pool) => Ok(Tx::Pg(pool.begin().await?)),
+            Db::Sqlite(pool) => Ok(Tx::Sqlite(pool.begin().await?)),
+        }
     }
 
     pub async fn fetch_optional(
@@ -524,6 +568,151 @@ impl Db {
                 Ok(res.rows_affected())
             }
         }
+    }
+}
+
+/// Default Postgres pool size when `DB_POOL_MAX` is unset or invalid.
+pub const DEFAULT_POOL_MAX: u32 = 20;
+
+/// Pool size from `DB_POOL_MAX` (also accepts `DB_POOL_SIZE`), clamped
+/// to 1..=500; default [`DEFAULT_POOL_MAX`].
+pub fn pool_max_from_env() -> u32 {
+    parse_pool_max(
+        std::env::var("DB_POOL_MAX")
+            .ok()
+            .or_else(|| std::env::var("DB_POOL_SIZE").ok())
+            .as_deref(),
+    )
+}
+
+/// Parse a pool-size value; anything missing, non-numeric or zero gives
+/// the default.
+pub fn parse_pool_max(raw: Option<&str>) -> u32 {
+    match raw.map(str::trim).and_then(|v| v.parse::<u32>().ok()) {
+        Some(n) if n > 0 => n.min(500),
+        _ => DEFAULT_POOL_MAX,
+    }
+}
+
+/// How long a request waits for a pooled connection (`DB_POOL_ACQUIRE_TIMEOUT_SECS`,
+/// default 10 s) before failing, instead of sqlx's 30 s default.
+fn pool_acquire_timeout() -> std::time::Duration {
+    let secs = std::env::var("DB_POOL_ACQUIRE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(10);
+    std::time::Duration::from_secs(secs)
+}
+
+/// An open transaction on either backend, with the same query API as
+/// `Db`. Dropping it without `commit` rolls it back.
+pub enum Tx {
+    Pg(sqlx::Transaction<'static, sqlx::Postgres>),
+    Sqlite(sqlx::Transaction<'static, sqlx::Sqlite>),
+}
+
+impl Tx {
+    pub async fn fetch_optional(
+        &mut self,
+        sql: &str,
+        args: &[Arg],
+    ) -> Result<Option<DynRow>, ApiError> {
+        match self {
+            Tx::Pg(tx) => {
+                let mut pg_args = PgArguments::default();
+                for a in args {
+                    add_arg_pg(&mut pg_args, a);
+                }
+                let row = sqlx::query_with(to_pg_placeholders(sql), pg_args)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+                Ok(row.map(DynRow::Pg))
+            }
+            Tx::Sqlite(tx) => {
+                let mut lite_args = SqliteArguments::default();
+                for a in args {
+                    add_arg_sqlite(&mut lite_args, a);
+                }
+                let row = sqlx::query_with(safe_sql(sql), lite_args)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+                Ok(row.map(DynRow::Sqlite))
+            }
+        }
+    }
+
+    pub async fn fetch_one(&mut self, sql: &str, args: &[Arg]) -> Result<DynRow, ApiError> {
+        self.fetch_optional(sql, args)
+            .await?
+            .ok_or_else(|| ApiError::from(sqlx::Error::RowNotFound))
+    }
+
+    pub async fn fetch_all(&mut self, sql: &str, args: &[Arg]) -> Result<Vec<DynRow>, ApiError> {
+        match self {
+            Tx::Pg(tx) => {
+                let mut pg_args = PgArguments::default();
+                for a in args {
+                    add_arg_pg(&mut pg_args, a);
+                }
+                let rows = sqlx::query_with(to_pg_placeholders(sql), pg_args)
+                    .fetch_all(&mut **tx)
+                    .await?;
+                Ok(rows.into_iter().map(DynRow::Pg).collect())
+            }
+            Tx::Sqlite(tx) => {
+                let mut lite_args = SqliteArguments::default();
+                for a in args {
+                    add_arg_sqlite(&mut lite_args, a);
+                }
+                let rows = sqlx::query_with(safe_sql(sql), lite_args)
+                    .fetch_all(&mut **tx)
+                    .await?;
+                Ok(rows.into_iter().map(DynRow::Sqlite).collect())
+            }
+        }
+    }
+
+    /// Execute a statement; returns the number of affected rows.
+    pub async fn execute(&mut self, sql: &str, args: &[Arg]) -> Result<u64, ApiError> {
+        match self {
+            Tx::Pg(tx) => {
+                let mut pg_args = PgArguments::default();
+                for a in args {
+                    add_arg_pg(&mut pg_args, a);
+                }
+                let res = sqlx::query_with(to_pg_placeholders(sql), pg_args)
+                    .execute(&mut **tx)
+                    .await?;
+                Ok(res.rows_affected())
+            }
+            Tx::Sqlite(tx) => {
+                let mut lite_args = SqliteArguments::default();
+                for a in args {
+                    add_arg_sqlite(&mut lite_args, a);
+                }
+                let res = sqlx::query_with(safe_sql(sql), lite_args)
+                    .execute(&mut **tx)
+                    .await?;
+                Ok(res.rows_affected())
+            }
+        }
+    }
+
+    pub async fn commit(self) -> Result<(), ApiError> {
+        match self {
+            Tx::Pg(tx) => tx.commit().await?,
+            Tx::Sqlite(tx) => tx.commit().await?,
+        }
+        Ok(())
+    }
+
+    pub async fn rollback(self) -> Result<(), ApiError> {
+        match self {
+            Tx::Pg(tx) => tx.rollback().await?,
+            Tx::Sqlite(tx) => tx.rollback().await?,
+        }
+        Ok(())
     }
 }
 
@@ -765,6 +954,11 @@ CREATE TABLE donations (
 -- re-entrantly. `amount` stays INTEGER per ADR-028 (production is
 -- BigInteger - finance amounts in tests stay below 2^31).
 ALTER TABLE donations ADD COLUMN payment_intent_id UUID;
+-- Production constraints `uq_donations_payment_intent_id` and
+-- `uq_donations_gateway_reference` (Python models.py), mirrored so the
+-- sqlite tests exercise the same double-finalise guard as Postgres.
+CREATE UNIQUE INDEX uq_donations_payment_intent_id ON donations (payment_intent_id);
+CREATE UNIQUE INDEX uq_donations_gateway_reference ON donations (gateway_reference);
 CREATE TABLE donation_campaigns (
     id UUID PRIMARY KEY, title JSONB NOT NULL, description JSONB,
     goal_amount BIGINT NOT NULL DEFAULT 0, raised_amount BIGINT NOT NULL DEFAULT 0,

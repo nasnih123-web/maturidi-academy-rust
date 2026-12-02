@@ -21,7 +21,7 @@ use crate::{
     auth_service::*,
     authn::{authenticate, require_full_scope, UserRow},
     captcha::enforce_captcha,
-    crypto::{hash_password, hash_token, token_urlsafe, verify_password},
+    crypto::{hash_password_async, hash_token, token_urlsafe, verify_password_async},
     db::{new_id, utc_now, IntoArg},
     errors::{ApiError, ApiResult},
     settings::{encrypt_value, get_typed_setting},
@@ -447,7 +447,7 @@ async fn set_password_with_setup_token_inner(
     )
     .await?;
     clear_setup_tokens(ctx.db, user.id).await?;
-    let hash = hash_password(new_password)?;
+    let hash = hash_password_async(new_password).await?;
     ctx.db
         .execute(
             "UPDATE users SET password_hash = ? WHERE id = ?",
@@ -579,7 +579,7 @@ async fn confirm_password_reset_inner(
         bad_token("توکن بازیابی نامعتبر یا منقضی است"),
     )
     .await?;
-    let hash = hash_password(new_password)?;
+    let hash = hash_password_async(new_password).await?;
     ctx.db
         .execute(
             "UPDATE users SET password_hash = ? WHERE id = ?",
@@ -620,7 +620,7 @@ async fn verify_second_factor(
     code: Option<&str>,
     recovery_code: Option<&str>,
 ) -> Result<&'static str, ApiError> {
-    if !verify_password(&user.password_hash, password) {
+    if !verify_password_async(&user.password_hash, password).await {
         return Err(ApiError::unauthorized(
             "invalid_credentials",
             "رمز عبور نادرست است",
@@ -835,7 +835,8 @@ pub async fn register(
         return Ok((StatusCode::CREATED, Json(user_summary(&user))));
     }
     let user_id = new_id();
-    let password_hash = hash_password(password.as_deref().unwrap_or(&token_urlsafe(32)))?;
+    let password_hash =
+        hash_password_async(password.as_deref().unwrap_or(&token_urlsafe(32))).await?;
     db.execute("INSERT INTO users (id, full_name, phone, email, password_hash, locale, is_active, is_verified, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, TRUE, FALSE, ?)", &[(user_id).into_arg(), (&full_name).into_arg(), (&phone).into_arg(), (&email).into_arg(), (&password_hash).into_arg(), (&locale).into_arg(), (utc_now()).into_arg()])
     .await?;
@@ -1335,7 +1336,7 @@ pub async fn twofa_recover(
             "ایمیل یا رمز عبور نادرست است",
         ));
     };
-    if !user.is_active || !verify_password(&user.password_hash, &password) {
+    if !user.is_active || !verify_password_async(&user.password_hash, &password).await {
         return Err(ApiError::unauthorized(
             "invalid_credentials",
             "ایمیل یا رمز عبور نادرست است",
