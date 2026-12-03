@@ -53,6 +53,7 @@ mod hifz_logic;
 mod hifz_mutashabihat;
 mod hijri;
 pub mod http_layers;
+pub mod jobs;
 mod jwt;
 mod library_visibility;
 mod localized;
@@ -217,6 +218,10 @@ pub struct Config {
     /// Sidecar forwarder: TCP connect timeout, separate from the
     /// time-to-headers timeout. 0 (default) means 5 s.
     pub sidecar_connect_timeout_secs: u64,
+    /// Job enqueue bridge (ADR-188): `arq` writes ARQ-compatible jobs
+    /// to Redis for the Python workers; anything else (default empty)
+    /// keeps every trigger's honest `enqueued: false`.
+    pub job_bridge: String,
 }
 
 /// `<redacted>` for a set secret, `<empty>` for an unset one — the
@@ -302,6 +307,7 @@ impl std::fmt::Debug for Config {
                 "sidecar_connect_timeout_secs",
                 &self.sidecar_connect_timeout_secs,
             )
+            .field("job_bridge", &self.job_bridge)
             .finish()
     }
 }
@@ -368,6 +374,7 @@ impl Default for Config {
             sidecar_timeout_secs: 0,
             sidecar_stream_idle_secs: 0,
             sidecar_connect_timeout_secs: 0,
+            job_bridge: String::new(),
         }
     }
 }
@@ -474,6 +481,7 @@ impl Config {
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0),
+            job_bridge: std::env::var("JOB_BRIDGE").unwrap_or_default(),
         }
     }
 }

@@ -1276,9 +1276,10 @@ pub async fn admin_chunk_set_status(
 // ---------------------------------------------------------------------------
 
 /// `POST /api/v1/admin/fatwa/ingest` — `knowledge.manage`, 202.
-/// `enqueued=false` always in Wave 3 (no ARQ enqueue from Rust; the
-/// run stays `queued` — a legitimate Python code path when Redis is
-/// down).
+/// With `JOB_BRIDGE=arq` (ADR-188) the run is enqueued as
+/// `ingest_knowledge_run(run_id)` on the `ai` queue; otherwise, or
+/// when Redis fails, `enqueued=false` and the run stays `queued` — the
+/// Python code path when Redis is down.
 pub async fn admin_ingest_trigger(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1315,23 +1316,54 @@ pub async fn admin_ingest_trigger(
         &[
             run_id.into_arg(),
             source_type.clone().into_arg(),
-            stats.into_arg(),
+            stats.clone().into_arg(),
             utc_now().into_arg(),
         ],
     )
     .await?;
+    let enqueued = enqueue_ingestion_run(&state, db, run_id, stats).await?;
     emit_event(
         db,
         "ingestion_run",
         &run_id.to_string(),
         "ingestion.run_triggered",
-        json!({ "source_type": source_type, "enqueued": false }),
+        json!({ "source_type": source_type, "enqueued": enqueued }),
     )
     .await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "run_id": run_id.to_string(), "status": "queued" })),
     ))
+}
+
+/// `service.trigger_ingestion`'s enqueue step: `ingest_knowledge_run`
+/// on the `ai` queue (ADR-188), then `stats.enqueued` = the outcome.
+/// The stats rewrite only touches a run that is still `queued`, so a
+/// worker that already picked the run up is never overwritten.
+pub(crate) async fn enqueue_ingestion_run(
+    state: &AppState,
+    db: &crate::db::Db,
+    run_id: Uuid,
+    mut stats: Value,
+) -> ApiResult<bool> {
+    let enqueued = crate::jobs::enqueue(
+        state,
+        "ai",
+        "ingest_knowledge_run",
+        &[crate::jobs::ArqArg::Str(run_id.to_string())],
+        &[],
+    )
+    .await
+    .is_some();
+    if enqueued {
+        stats["enqueued"] = Value::Bool(true);
+        db.execute(
+            "UPDATE ingestion_runs SET stats = ? WHERE id = ? AND status = 'queued'",
+            &[stats.into_arg(), run_id.into_arg()],
+        )
+        .await?;
+    }
+    Ok(enqueued)
 }
 
 /// `GET /api/v1/admin/fatwa/ingest/{run_id}` — `knowledge.manage`.

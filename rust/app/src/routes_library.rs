@@ -735,9 +735,38 @@ fn validate_cover(filename: Option<&str>, content: &[u8]) -> ApiResult<(String, 
     ))
 }
 
+/// `service._enqueue_media_job` — `job_name(str(item_id))` on the
+/// `media` queue via the ARQ bridge (ADR-188); `false` when the bridge
+/// is off or Redis fails (status stays `pending`, as in Python).
+pub(crate) async fn enqueue_media_job(state: &AppState, job: &str, item_id: Uuid) -> bool {
+    crate::jobs::enqueue(
+        state,
+        "media",
+        job,
+        &[crate::jobs::ArqArg::Str(item_id.to_string())],
+        &[],
+    )
+    .await
+    .is_some()
+}
+
+/// `service._maybe_enqueue_pipeline` after the item is stored:
+/// `transcribe_media` for audio/video, `ocr_pdf` for a PDF.
+async fn maybe_enqueue_pipeline(state: &AppState, kind: &str, item_id: Uuid) {
+    match kind {
+        "audio" | "video" | "video_360" => {
+            enqueue_media_job(state, "transcribe_media", item_id).await;
+        }
+        "pdf" => {
+            enqueue_media_job(state, "ocr_pdf", item_id).await;
+        }
+        _ => {}
+    }
+}
+
 /// `service._auto_pipeline_enabled` — `media.auto_pipeline`, default
-/// true. The enqueue itself is a no-op (no ARQ in Rust); statuses go
-/// `pending` exactly as Python with an offline worker.
+/// true. Statuses go `pending`; the enqueue runs through the ARQ
+/// bridge after the row is stored (`maybe_enqueue_pipeline`).
 async fn auto_pipeline_enabled(db: &Db, config: &crate::Config) -> ApiResult<bool> {
     let Some(raw) = get_setting(db, config, "media.auto_pipeline").await? else {
         return Ok(true);
@@ -2029,8 +2058,8 @@ async fn create_upload_item(
     }
     // The media pipeline (transcribe/OCR) is a Python worker: with the
     // auto-pipeline flag on, statuses go `pending` (they already are)
-    // and the enqueue is a no-op returning false.
-    let _ = auto_pipeline_enabled(db, &state.config).await?;
+    // and the job is enqueued once the row exists (ADR-188).
+    let pipeline = auto_pipeline_enabled(db, &state.config).await?;
 
     let now = utc_now();
     let size = content.len() as i32;
@@ -2061,6 +2090,9 @@ async fn create_upload_item(
     item.file_size_bytes = Some(size);
     item.mime_type = Some(mime.clone());
     item.insert(db).await?;
+    if pipeline {
+        maybe_enqueue_pipeline(state, &item.kind, item.id).await;
+    }
 
     emit_event(
         db,
@@ -2752,6 +2784,7 @@ async fn update_item_inner(
 
     archive_version(db, item, Some(actor.user.id), patch.note.clone().flatten()).await?;
 
+    let mut pipeline = false;
     if let Some((content, filename)) = new_content {
         let (ext, mime) = validate_upload(&item.kind, filename.as_deref(), &content)?;
         let media_key = format!("library/{}/{}{}", item.kind, Uuid::new_v4().simple(), ext);
@@ -2767,7 +2800,7 @@ async fn update_item_inner(
         item.ocr_status = "pending".to_string();
         item.processing_error = None;
         item.ai_indexed = false;
-        let _ = auto_pipeline_enabled(db, &state.config).await?;
+        pipeline = auto_pipeline_enabled(db, &state.config).await?;
     }
 
     if let Some(Some(v)) = &patch.title {
@@ -2810,6 +2843,9 @@ async fn update_item_inner(
     item.version = item.version.saturating_add(1);
     item.updated_at = utc_now();
     item.save(db).await?;
+    if pipeline {
+        maybe_enqueue_pipeline(state, &item.kind, item.id).await;
+    }
 
     emit_event(
         db,
@@ -3598,9 +3634,9 @@ pub async fn import_item(
 }
 
 /// `POST /api/v1/admin/library/items/{item_id}/reprocess` — re-queue
-/// STT/OCR on the media queue. The worker is a Python sidecar, so the
-/// enqueue honestly reports `enqueued: false` and the status stays
-/// `pending` until the worker runs.
+/// STT/OCR on the media queue (ARQ bridge, ADR-188). With the bridge
+/// off or Redis down the audit honestly records `enqueued: false` and
+/// the status stays `pending` until a worker runs.
 pub async fn reprocess_item(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3636,6 +3672,12 @@ pub async fn reprocess_item(
     }
     item.updated_at = utc_now();
     item.save(db).await?;
+    let job_name = if job == "transcribe" {
+        "transcribe_media"
+    } else {
+        "ocr_pdf"
+    };
+    let enqueued = enqueue_media_job(&state, job_name, item.id).await;
     let (ip, ua) = client_ip_ua(&headers, peer, &state);
     log_audit(
         db,
@@ -3645,7 +3687,7 @@ pub async fn reprocess_item(
         "library_item",
         Some(&item.id.to_string()),
         None,
-        Some(json!({ "job": job, "enqueued": false })),
+        Some(json!({ "job": job, "enqueued": enqueued })),
         ip.as_deref(),
         ua.as_deref(),
     )
