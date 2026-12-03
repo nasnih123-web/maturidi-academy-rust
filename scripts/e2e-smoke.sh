@@ -67,7 +67,7 @@ def check(name, cond, detail=""):
 
 def compose(*args):
     p = subprocess.run(COMPOSE + list(args), capture_output=True, text=True)
-    return p.returncode, (p.stdout + p.stderr).strip()
+    return p.returncode, p.stdout.strip() or p.stderr.strip()
 
 
 def totp(secret_b32, t=None):
