@@ -171,6 +171,16 @@ linked from `rust/MAP.md` and `README.md`.
 - **Why it blocks:** while it is not a required check, a PR could merge with a new production-only SQL failure.
 - **Unblocks when:** `schema-migrated` is added to the required checks on `main` (alongside `rust`, `redis`, `docker`, `alembic`) when `integration/rust-ready` merges.
 
+### 23. Two event dispatchers when the Python sidecar runs beside the Rust API (ADR-189)
+- **What:** the original API's lifespan starts its domain-events dispatcher; the sidecar is that API, so a Rust + sidecar deployment has two pollers on `domain_events`.
+- **Why it blocks:** realtime/outbox consumers may see an event delivered twice (or claimed by the process whose subscribers are not connected).
+- **Unblocks when:** staging proves the claim is exclusive (row lock / status flip) or the sidecar's dispatcher is disabled by configuration; the e2e stack runs both today.
+
+### 24. Original `app/worker.py` does not register the `ai` queue's job (ADR-189)
+- **What:** at `LOCKED_COMMIT`, `python -m app.worker ai` registers no function (`app.modules.fatwa.ingestion` is never imported) and arq exits at startup.
+- **Why it blocks:** fatwa/content ingestion never runs with the original start command.
+- **Unblocks when:** the original repo adds the import (then a re-lock), or every deployment runs the import shim used in `docker-compose.yml`.
+
 ## Closed by `integration/rust-ready` (#4 + #6 + #7 + #5 merged together, ADR-186)
 
 Recorded so they are not re-raised. Each is closed only because every

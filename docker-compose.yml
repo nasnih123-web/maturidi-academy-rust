@@ -1,0 +1,170 @@
+# docker-compose.yml — full local / CI stack: Rust API in front, the
+# original Python API as an internal sidecar, the original ARQ workers
+# behind the Rust job bridge (ADR-188/189).
+#
+#   git clone https://github.com/nasnih123-web/maturidi-academy original
+#   git -C original checkout "$(. scripts/locked-base.env; echo $LOCKED_COMMIT)"
+#   docker compose build
+#   docker compose up -d
+#   bash scripts/e2e-smoke.sh            # API_URL defaults to http://127.0.0.1:8080
+#
+# ORIGINAL_DIR (default ./original) is the original repo checked out at
+# LOCKED_COMMIT from scripts/locked-base.env — read-only, only built.
+# Secrets come from .env.compose.example (dummy, non-secret values for a
+# throwaway stack). Put real overrides in .env.compose (git-ignored,
+# optional) — NEVER in this file.
+#
+# Only the Rust `api` publishes a port. Postgres, Redis, the sidecar and
+# the workers live on the internal network only.
+
+name: maturidi-rust
+
+x-env: &shared-env
+  env_file:
+    - path: .env.compose.example
+      required: true
+    - path: .env.compose
+      required: false
+
+# Python side: the original apps/api image (built once, by `migrate`).
+# The Python async driver needs postgresql+asyncpg://, the Rust binary
+# plain postgres:// — the SAME database, two spellings.
+x-python: &python
+  <<: *shared-env
+  image: maturidi-py:compose
+  pull_policy: never
+  restart: unless-stopped
+  depends_on:
+    migrate: { condition: service_completed_successfully }
+    redis: { condition: service_healthy }
+    storage-init: { condition: service_completed_successfully }
+  environment: &python-environment
+    DATABASE_URL: "postgresql+asyncpg://maturidi:${POSTGRES_PASSWORD:-compose-dummy-pg-password}@postgres:5432/maturidi"
+    REDIS_URL: redis://redis:6379/0
+    STORAGE_LOCAL_DIR: /data/storage
+    # start.sh (alembic + seed + an embedded media worker loop) never
+    # runs here: every Python service has an explicit command. Kept off
+    # anyway so the image's start.sh, if ever used, would not spawn a
+    # second media worker beside worker-media.
+    MEDIA_WORKER: "off"
+  volumes:
+    - storage:/data/storage
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: maturidi
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-compose-dummy-pg-password}"
+      POSTGRES_DB: maturidi
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U maturidi -d maturidi"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # Local storage shared by the Rust API (writes uploads) and the Python
+  # workers (read them for OCR/STT). Both images run as uid 10001.
+  storage-init:
+    image: alpine:3.20
+    restart: "no"
+    command: ["sh", "-c", "mkdir -p /data/storage && chown -R 10001:10001 /data/storage"]
+    volumes:
+      - storage:/data/storage
+
+  # One-off release migration (ADR-171): Alembic at LOCKED_COMMIT, then
+  # the idempotent seed (roles, permissions, first super_admin from
+  # ADMIN_EMAIL / ADMIN_PASSWORD). Nothing else ever migrates.
+  migrate:
+    <<: *shared-env
+    build:
+      context: ${ORIGINAL_DIR:-./original}/apps/api
+    image: maturidi-py:compose
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      <<: *python-environment
+    command: ["sh", "-c", "alembic upgrade head && python -u -m app.seed"]
+
+  # The Python API as the sidecar for the routes the Rust binary does not
+  # own (sidecar-contract.md). uvicorn directly — never start.sh.
+  sidecar:
+    <<: *python
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "30"]
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  # ARQ workers, one per queue (app/core/queues.py). `critical` has no
+  # registered function or cron at LOCKED_COMMIT (arq refuses to start
+  # such a worker), so it is not run.
+  #
+  # worker-ai: app/worker.py at LOCKED_COMMIT does not import
+  # app.modules.fatwa.ingestion, so `python -m app.worker ai` registers
+  # NO function and arq exits ("at least one function or cron_job must
+  # be registered") — an original-repo bug (ADR-189). Deployment-side
+  # workaround without touching the original: import the module (its
+  # @register_task("ai") runs), then the unmodified app.worker.main.
+  worker-ai:
+    <<: *python
+    command: ["python", "-c", "import app.modules.fatwa.ingestion; from app.worker import main; main(['ai'])"]
+  worker-media:
+    # The media worker's startup gate (app/core/media_tools.py) needs
+    # ffmpeg, tesseract, poppler and faster-whisper — all in the image.
+    <<: *python
+    command: ["python", "-m", "app.worker", "media"]
+  worker-telegram:
+    <<: *python
+    command: ["python", "-m", "app.worker", "telegram"]
+  worker-notifications:
+    <<: *python
+    command: ["python", "-m", "app.worker", "notifications"]
+  worker-analytics:
+    <<: *python
+    command: ["python", "-m", "app.worker", "analytics"]
+
+  # The Rust API — the only public service.
+  api:
+    <<: *shared-env
+    build:
+      context: .
+    image: maturidi-api-rs:compose
+    restart: unless-stopped
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      storage-init: { condition: service_completed_successfully }
+      sidecar: { condition: service_started }
+    environment:
+      DATABASE_URL: "postgres://maturidi:${POSTGRES_PASSWORD:-compose-dummy-pg-password}@postgres:5432/maturidi"
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_LOCAL_DIR: /data/storage
+      SIDECAR_URL: http://sidecar:8000
+      JOB_BRIDGE: arq
+      PORT: "8000"
+    ports:
+      - "${API_PORT:-8080}:8000"
+    volumes:
+      - storage:/data/storage
+
+volumes:
+  pgdata:
+  storage:

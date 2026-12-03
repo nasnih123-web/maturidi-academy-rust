@@ -1553,3 +1553,59 @@ Status: accepted
 Context: the old lock (ADR-148/155: main `9154d17` + PRs #193/#194 merged locally, never pushed, head `f2a3b4c5d6e7`) was behind the live original main, so a restore of the live DB (head `0f64b32a1eae`) was correctly refused by the preflight.
 Decision: the locked base is original main `6a2edbd28dac5236a9666baadd240dd884e3ef9d` (merge PR #205), tree `282020a9bfb6f3bc60aff73b07cfc8c18c773846`, single Alembic head `0f64b32a1eae` (54 revisions, verified 2026-12-02 on a clone), 125 public tables (124 app + `alembic_version`). It is a pushed commit, so the CI `alembic` job checks it out by SHA and the PR #193/#194 merge steps are deleted; `scripts/alembic-check.sh` still proves the tree hash (and reports whether HEAD is `LOCKED_COMMIT`). `scripts/cutover.sh` expects head `0f64b32a1eae` and checks `hifz_dispute_feedback` + `children_progress` among its core tables. Key names and values match `scripts/locked-base.env` on the docs branch, which must be moved to these values when the branches meet. CI's sequential PG loop gains `wave9_port`.
 Consequences: supersedes ADR-155's checkout mechanism. Any later original-repo change needs a new re-lock ADR.
+
+## ADR-186: Integration branch — TEST_SCHEMA aligned with the Alembic schema; production-only SQL failures fixed (decided by Dash per ADR-010, 2026-12-03)
+Status: accepted
+Context: `integration/rust-ready` merges #4 (data integrity), #6 (security hardening), #7 (original-main sync, ADR-180–185) and #5 (cutover/schema, ADR-169–172). The `schema-migrated` job (ADR-170) measured 121 TEST_SCHEMA drift findings and 14 PG smokes that failed only on the real migrated schema at `0f64b32a1eae` — the hand-written test schema was hiding real bugs, the worst being a 500 on every registration.
+Decision: fix the Rust code against the real schema and make the test schema match it, instead of baselining the drift:
+- register no longer writes `notification_preferences.created_at` (the column does not exist);
+- `platform_settings.updated_at` (admin settings PUT, key rotation) and `user_roles.created_at` (role grant) are bound explicitly — NOT NULL with no server default;
+- `donations.amount` and `sync_tombstones.version` are BIGINT: decoded as i64, `SUM(BIGINT)` cast back to BIGINT; `users.date_of_birth` is DATE: decoded as `NaiveDate`, bound as a date;
+- `DynRow::try_get` widens INT2/INT4 → i64 and FLOAT4 → f64 on Postgres (e.g. `users.totp_last_step` is INT4);
+- TEST_SCHEMA: `json` (not `jsonb`) where Alembic made json (104 columns), int8/float8/date types, the real NOT NULL set, no defaults the real schema lacks (42 removed), `permissions`/`notification_preferences.created_at` removed, `user_roles.created_at` added; fixtures follow;
+- dead-letter fixtures set `retry_count` (dead letter = `retry_count >= max` on the real schema);
+- `scripts/schema-diff.py` gains a `default_missing` finding and runs strict; `scripts/pg-smoke-migrated.sh` runs strict (both baselines are empty) and includes `wave9_port`; CI `cargo test --no-fail-fast` so one failing binary no longer hides the rest.
+Consequences: `schema-migrated` fails on any new finding (blocker #22: make it a required check). Blocker #19 closed. PR #8 supersedes #4–#7.
+
+## ADR-187: Sidecar forwarder — connect / time-to-headers / per-chunk idle timeouts and the gateway-error envelope (decided by Dash per ADR-010, 2026-12-03)
+Status: accepted
+Context: ADR-159 bounded each sidecar call with one total timeout on the shared 30 s client. Audit findings B4–B6: a total timeout cuts a long SSE answer that is still producing; a connect to a dead sidecar waited the whole route timeout; an edge/uvicorn HTML 502/503/504 was relayed verbatim, so clients got a non-JSON body instead of the standard error envelope; `Expect: 100-continue` and `Upgrade` were forwarded although the forwarder has already read the body and speaks plain HTTP.
+Decision:
+- a dedicated `AppState.sidecar_client`: connect timeout `SIDECAR_CONNECT_TIMEOUT_SECS` (0 = 5 s), idle-pool 90 s, **no total timeout**, no env proxy (the sidecar is a private-network service);
+- the per-route timeout (ADR-159 table, `SIDECAR_TIMEOUT_SECS` override) now bounds the call **up to the response headers** only;
+- the body is bounded by a per-chunk idle timeout `SIDECAR_STREAM_IDLE_SECS` (0 = 120 s; Python's `ai.stream_timeout_s` is 60 s, plus retrieval headroom). On a stall or upstream error after the headers: an SSE stream ends with `data: {"type":"error","error":"<route code>"}` + `data: [DONE]`; any other body is aborted with a body error (never a silently truncated "complete" body);
+- an upstream 502/503/504 whose `Content-Type` is not JSON becomes the route's standard 503 envelope (`{"error":{"code":"<route code>",...}}`); 4xx and JSON 5xx from the sidecar pass through verbatim;
+- `Expect` joins the stripped hop-by-hop set (with `Upgrade`, `Connection` and anything `Connection` lists).
+Consequences: the sidecar contract (`rust/app-cases/wave9/sidecar-contract.md`) and `.env.example` document both new variables. Tests: `wave9_pr3.rs` — `sidecar_gateway_html_502_504_503_get_the_envelope`, `sidecar_json_errors_and_4xx_pass_through`, `sidecar_long_stream_is_not_cut_by_the_route_timeout`, `sidecar_stalled_sse_ends_with_error_event_and_done`, `sidecar_stalled_non_stream_body_aborts`, `sidecar_connect_timeout_is_short_and_separate`; `security_hardening.rs` — Expect/Upgrade stripped.
+
+## ADR-188: ARQ-compatible job enqueue bridge from Rust, behind `JOB_BRIDGE=arq` (decided by Dash per ADR-010, 2026-12-03)
+Status: accepted
+Context: the background workers stay Python (`python -m app.worker <queue>`, arq 0.28.0 pinned in the original `apps/api/requirements.txt` at `LOCKED_COMMIT`). Until now every Rust trigger answered the honest `enqueued: false` (ADR-022/045) — correct, but it means nothing ever ran in a Rust-fronted deployment.
+Decision: `rust/app/src/jobs.rs` writes jobs exactly as `ArqRedis.enqueue_job` (arq 0.28.0 `connections.py`/`jobs.py`, read from the released wheel): `MULTI; PSETEX arq:job:<uuid4 hex> 86400000 <pickle>; ZADD <queue> <enqueue_ms> <id>; EXEC`, where the pickle (protocol 2, written by a minimal encoder) loads to `{'t': None, 'f': <fn>, 'a': (<args>,), 'k': {<kwargs>}, 'et': <enqueue_ms>}`. arq's `WATCH`/exists guard is omitted because Rust never passes a caller-chosen `_job_id`. Queue names are the bare `QUEUES` keys (`critical`, `ai`, `media`, `telegram`, `notifications`, `analytics`). Wired triggers (function names/args from the original repo):
+
+| Trigger | Queue | Job |
+|---|---|---|
+| `POST /api/v1/admin/fatwa/ingest` | ai | `ingest_knowledge_run(run_id)` |
+| `POST /api/v1/admin/content/ai-sources/.../reindex` (content ingest) | ai | `ingest_knowledge_run(run_id)` |
+| library upload / update with new content (auto-pipeline on) | media | `transcribe_media(item_id)` (audio/video/video_360) or `ocr_pdf(item_id)` (pdf) |
+| `POST /api/v1/admin/library/items/{id}/reprocess` | media | `transcribe_media` / `ocr_pdf` (item_id) |
+| `POST /api/v1/admin/videos/{id}/subtitles/generate` | media | `generate_subtitles(item_id)` |
+| Telegram publish + retry | telegram | `telegram_publish_message(published_id=…)` |
+| `POST /api/v1/telegram/import` | telegram | `telegram_import_channel(channel=…, limit=…, actor_id=…)` |
+
+The bridge is **off by default** (`JOB_BRIDGE` unset): every trigger keeps `enqueued: false`, so the existing tests and a deployment without workers behave as before. With it on, a Redis error (3 s bound) is still `enqueued: false`, never a 5xx — Python's `except Exception: enqueued = False`. For ingestion runs, `stats.enqueued` is rewritten only while the run is still `queued`, so a worker that already picked it up is never overwritten.
+Consequences: the payload is pinned by unit tests (byte vectors verified with CPython `pickle.loads`, plus a live `pickle.loads` round-trip when python3 is present) and by `wave9_pr2_arq_bridge_enqueue` against real Redis (key, 1-day PTTL, ZSCORE). The real worker pick-up is proven by the `e2e-stack` CI job (ADR-189). Known original-repo gap: `app/worker.py` at `LOCKED_COMMIT` does not import `app.modules.fatwa.ingestion`, so the `ai` worker registers no functions (see ADR-189).
+
+## ADR-189: One compose stack + an `e2e-stack` CI job prove the Rust API, the Python sidecar and the ARQ workers together (decided by Dash per ADR-010, 2026-12-03)
+Status: accepted
+Context: every earlier job proved one side alone (Rust tests on TEST_SCHEMA or the migrated schema, Alembic on the original, mock sidecars). Nothing had run the Rust binary in front of the real Python sidecar and workers on one database.
+Decision: `docker-compose.yml` at the repo root (dummy env in `.env.compose.example`, optional real overrides in git-ignored `.env.compose`):
+- `postgres` (`pgvector/pgvector:pg17`), `redis` (`redis:7-alpine`), `storage-init` (chowns the shared local-storage volume to uid 10001, the user of both images);
+- `migrate` one-off: the original `apps/api` image built from `ORIGINAL_DIR` (default `./original`, checked out at `LOCKED_COMMIT`), `alembic upgrade head && python -m app.seed` — the only thing that migrates (ADR-171);
+- `sidecar`: the same image, `uvicorn app.main:app` directly (never `start.sh`), internal only;
+- workers `ai`, `media`, `telegram`, `notifications`, `analytics` (`python -m app.worker <queue>`); `critical` has no function or cron at `LOCKED_COMMIT` and arq refuses to start an empty worker, so it is not run; `MEDIA_WORKER=off` everywhere (the embedded media loop lives in `start.sh`, which never runs here);
+- `api`: the repo Dockerfile, the only published port (`API_PORT`, default 8080), `SIDECAR_URL=http://sidecar:8000`, `JOB_BRIDGE=arq`.
+Python services get `DATABASE_URL=postgresql+asyncpg://…`, the Rust API `postgres://…` (same database). `JWT_SECRET`, `ENCRYPTION_KEY(_VERSION/S)` and `STORAGE_SIGNING_SECRET(_PREVIOUS)` come from the one env file for both.
+Original-repo gap found and worked around on the deployment side: `app/worker.py` at `LOCKED_COMMIT` does not import `app.modules.fatwa.ingestion`, so `python -m app.worker ai` registers no function and arq exits at startup — fatwa/content ingestion would never run even in the original deployment. `worker-ai` runs `python -c "import app.modules.fatwa.ingestion; from app.worker import main; main(['ai'])"` (the unmodified entrypoint, after the import that registers `ingest_knowledge_run`). The real fix (one import line in `app/worker.py`) belongs to the original repo; the e2e smoke prints each queue's registry so the gap stays visible.
+CI job `e2e-stack` checks out the original at `LOCKED_COMMIT`, `docker compose build && up -d`, and runs `scripts/e2e-smoke.sh` through the Rust API only: `/ready`; register → login → refresh → `/users/me`; Quran ayah, library list, hifz dashboard; `POST /api/v1/fatwa/ask` forwarded to the sidecar (must answer < 500 with no LLM configured); seeded super_admin login with TOTP enrolment → `/admin/users`; fatwa ingest → `stats.enqueued == true` → the run reaches `done`/`failed` on `worker-ai`; a PDF upload → `ocr_pdf` on `worker-media` reaches a terminal `ocr_status`; reprocess. Compose logs are dumped and uploaded on failure.
+Consequences: known limitation — the Python sidecar's lifespan starts its own domain-event dispatcher beside the Rust one, so in this stack both poll `domain_events`; a single-dispatcher rule for staging is recorded in blocker #23.

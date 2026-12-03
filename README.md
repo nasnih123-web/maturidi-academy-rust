@@ -19,7 +19,7 @@ is deprecated by Railway and not read for new services — healthcheck
 
 ## CI
 
-`.github/workflows/ci.yml` has five jobs. Four are merge gates today (a failing
+`.github/workflows/ci.yml` has six jobs. Four are merge gates today (a failing
 run blocks the PR — branch protection requires the checks `rust`,
 `redis`, `docker` and `alembic` on `main`; set 2026-11-23, see
 `rust/MAP.md`, Wave 9 PR-2):
@@ -50,6 +50,31 @@ run blocks the PR — branch protection requires the checks `rust`,
   migrated schema), with logs uploaded as artifact `schema-migrated`.
   Both baselines are empty: ANY schema finding or failing smoke fails the
   job. To be added to branch protection when this lands (blocker #22).
+
+- **`e2e-stack`** (ADR-189) — the whole system in `docker-compose.yml`:
+  the original API image at `LOCKED_COMMIT` as the `migrate` one-off
+  (Alembic + seed), the internal `sidecar` (uvicorn only) and the ARQ
+  workers, with the Rust API in front (`JOB_BRIDGE=arq`).
+  `scripts/e2e-smoke.sh` drives it through the Rust API only (auth,
+  reads, hifz, admin with TOTP, a sidecar-forwarded route, fatwa ingest
+  to a terminal run status on `worker-ai`, a PDF upload to a terminal
+  OCR status on `worker-media`). Compose logs are uploaded on failure.
+
+## Full local stack
+
+```bash
+git clone https://github.com/nasnih123-web/maturidi-academy original
+git -C original checkout "$(. scripts/locked-base.env; echo $LOCKED_COMMIT)"
+docker compose build && docker compose up -d
+bash scripts/e2e-smoke.sh          # Rust API on http://127.0.0.1:8080
+docker compose down -v
+```
+
+`.env.compose.example` holds dummy, non-secret values shared by the Rust
+API and every Python service (`JWT_SECRET`, `ENCRYPTION_KEY*`,
+`STORAGE_SIGNING_SECRET*`, first admin). Database URL: the Rust binary
+takes `postgres://…`, the Python services `postgresql+asyncpg://…` — the
+same database (see `rust/app-cases/wave9/sidecar-contract.md`).
 
 Local verification mirrors CI: `cargo fmt --all -- --check`,
 `cargo clippy --all-targets -- -D warnings`, then the test suite one

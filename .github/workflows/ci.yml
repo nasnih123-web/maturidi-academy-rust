@@ -394,3 +394,50 @@ jobs:
           name: schema-migrated
           path: ${{ env.ARTIFACTS }}
           if-no-files-found: warn
+
+  e2e-stack:
+    # Full stack (ADR-189): docker-compose.yml with the original API at
+    # LOCKED_COMMIT as migrate one-off + internal sidecar + ARQ workers,
+    # the Rust API in front with JOB_BRIDGE=arq. scripts/e2e-smoke.sh
+    # drives everything through the Rust API. Compose logs are dumped on
+    # failure. No continue-on-error.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the locked base (scripts/locked-base.env)
+        id: lb
+        run: |
+          set -euo pipefail
+          . scripts/locked-base.env
+          echo "commit=$LOCKED_COMMIT" >> "$GITHUB_OUTPUT"
+      - name: Check out the original repo at LOCKED_COMMIT (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: nasnih123-web/maturidi-academy
+          ref: ${{ steps.lb.outputs.commit }}
+          path: original
+      - name: Compose config
+        run: docker compose config --quiet
+      - name: Build images
+        run: docker compose build
+      - name: Start the stack
+        run: docker compose up -d
+      - name: E2E smoke through the Rust API
+        run: bash scripts/e2e-smoke.sh
+      - name: Stack status
+        if: always()
+        run: docker compose ps -a
+      - name: Dump compose logs on failure
+        if: failure()
+        run: docker compose logs --no-color --timestamps > compose-logs.txt 2>&1; tail -n 600 compose-logs.txt
+      - name: Upload compose logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-compose-logs
+          path: compose-logs.txt
+          if-no-files-found: ignore
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
