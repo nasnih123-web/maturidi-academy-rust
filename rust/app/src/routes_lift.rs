@@ -582,8 +582,9 @@ fn not_found_response() -> Response {
 // ===========================================================================
 
 /// One sidecar route's contract: the 503 code when the sidecar is
-/// unset/unreachable/timed-out, the timeout bounding the whole
-/// upstream call, the request-body cap, and the error when the cap is
+/// unset/unreachable/timed-out, the timeout bounding the upstream
+/// call up to its response headers (the body is bounded per chunk by
+/// `SIDECAR_STREAM_IDLE_SECS`, never in total), the request-body cap, and the error when the cap is
 /// exceeded (the Python-equivalent code, answered before any byte
 /// goes upstream).
 struct SidecarRoute {
@@ -684,10 +685,12 @@ async fn forward_to_sidecar(
         .map(|pq| pq.as_str())
         .unwrap_or("/");
     let url = format!("{}{path_and_query}", base.trim_end_matches('/'));
-    let mut request = state
-        .client
-        .request(parts.method.clone(), &url)
-        .timeout(sidecar_timeout(&state.config, route));
+    // `sidecar_client` has no total timeout: time-to-headers is bounded
+    // by `tokio::time::timeout` around `send()` below, and the body by a
+    // per-chunk idle timeout (`idle_guarded`), so a long SSE answer that
+    // keeps producing is never cut mid-stream (audit B4). Connect has
+    // its own short timeout on the client (B6).
+    let mut request = state.sidecar_client.request(parts.method.clone(), &url);
     // Header hygiene (audit H-6): hop-by-hop headers (Connection,
     // Keep-Alive, TE, Trailer, Transfer-Encoding, Upgrade, Proxy-*, and
     // anything `Connection` lists) describe the client's connection,
@@ -714,12 +717,36 @@ async fn forward_to_sidecar(
     }
     let proto = forwarded_proto(&parts, peer, &state.config.trusted_proxies);
     request = request.header("x-forwarded-proto", proto);
-    let upstream = match request.body(bytes).send().await {
-        Ok(r) => r,
-        Err(_) => return sidecar_unavailable(route.code),
+    let send = request.body(bytes).send();
+    let upstream = match tokio::time::timeout(sidecar_timeout(&state.config, route), send).await {
+        Ok(Ok(r)) => r,
+        // Connect refused/timed out, DNS failure, reset, or no headers
+        // within the route timeout: the route's 503 envelope.
+        Ok(Err(_)) | Err(_) => return sidecar_unavailable(route.code),
     };
     let status = upstream.status();
     let headers = upstream.headers().clone();
+    // A gateway-shaped failure without a JSON body (an edge's HTML
+    // "Application failed to respond" 502, a crashed uvicorn, a 504)
+    // carries no `{"error": ...}` envelope: answer the route's 503
+    // instead (audit B5). 4xx and JSON 5xx from the sidecar itself are
+    // the sidecar's real answer and pass through verbatim.
+    if is_gateway_failure(status, &headers) {
+        tracing::warn!(
+            status = status.as_u16(),
+            code = route.code,
+            "sidecar gateway failure"
+        );
+        return sidecar_unavailable(route.code);
+    }
+    let is_sse = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("text/event-stream")
+        });
     let mut builder = Response::builder().status(status);
     let listed = crate::net::connection_listed(&headers);
     for (name, value) in headers.iter() {
@@ -728,9 +755,89 @@ async fn forward_to_sidecar(
         }
         builder = builder.header(name, value);
     }
+    let idle = sidecar_stream_idle(&state.config);
     builder
-        .body(Body::from_stream(upstream.bytes_stream()))
+        .body(Body::from_stream(idle_guarded(
+            upstream.bytes_stream(),
+            idle,
+            is_sse,
+            route.code,
+        )))
         .unwrap_or_else(|_| sidecar_unavailable(route.code))
+}
+
+/// Default idle bound between two upstream body chunks (B4). Python's
+/// own `ai.stream_timeout_s` defaults to 60 s; 120 s leaves room for
+/// its retrieval step before the first token.
+const SIDECAR_STREAM_IDLE_DEFAULT_SECS: u64 = 120;
+
+fn sidecar_stream_idle(config: &Config) -> Duration {
+    Duration::from_secs(match config.sidecar_stream_idle_secs {
+        0 => SIDECAR_STREAM_IDLE_DEFAULT_SECS,
+        n => n,
+    })
+}
+
+/// True for an upstream 502/503/504 whose body is not JSON — a proxy
+/// or crash page, not the sidecar's own error envelope.
+pub(crate) fn is_gateway_failure(status: StatusCode, headers: &axum::http::HeaderMap) -> bool {
+    let gateway = matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    );
+    if !gateway {
+        return false;
+    }
+    let json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase())
+        .is_some_and(|v| v.contains("application/json") || v.contains("+json"));
+    !json
+}
+
+/// Wrap the upstream body in a per-chunk idle timeout. A stream that
+/// keeps producing runs as long as it likes; one that goes silent for
+/// `idle`, or errors after the headers were sent, ends:
+/// - `text/event-stream`: with a final `data: {"type":"error",...}`
+///   event (the shape Python's fatwa SSE uses for a mid-stream provider
+///   error) and `data: [DONE]`, so the client sees a clean end;
+/// - anything else: with a body error, so the client's connection is
+///   aborted instead of receiving a silently truncated "complete" body.
+fn idle_guarded<S>(
+    inner: S,
+    idle: Duration,
+    is_sse: bool,
+    code: &'static str,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let inner = Box::pin(inner);
+    futures_util::stream::unfold(Some(inner), move |state| async move {
+        let mut inner = state?;
+        match tokio::time::timeout(idle, inner.next()).await {
+            Ok(Some(Ok(chunk))) => Some((Ok(chunk), Some(inner))),
+            Ok(None) => None,
+            Ok(Some(Err(_))) | Err(_) => {
+                tracing::warn!(code, "sidecar body stalled or failed after headers");
+                if is_sse {
+                    let event = serde_json::json!({"type": "error", "error": code});
+                    let tail = format!("data: {event}\n\ndata: [DONE]\n\n");
+                    Some((Ok(bytes::Bytes::from(tail)), None))
+                } else {
+                    Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "sidecar body stalled",
+                        )),
+                        None,
+                    ))
+                }
+            }
+        }
+    })
 }
 
 /// `X-Forwarded-Proto` for the sidecar: the client's value only when

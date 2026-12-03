@@ -618,6 +618,8 @@ fn hostile_sidecar_request(peer: [u8; 4]) -> Request<Body> {
         ("keep-alive", "timeout=5"),
         ("te", "trailers"),
         ("transfer-encoding", "chunked"),
+        ("expect", "100-continue"),
+        ("upgrade", "h2c"),
     ] {
         request = with_header(request, name, value);
     }
@@ -664,6 +666,8 @@ async fn sidecar_forwarder_strips_hop_by_hop_and_forwarding_headers() {
         "keep-alive",
         "te",
         "transfer-encoding",
+        "expect",
+        "upgrade",
     ] {
         assert!(seen.get(gone).is_none(), "{gone} reached the sidecar");
     }

@@ -262,6 +262,11 @@ const HOP_BY_HOP: &[&str] = &[
     "trailer",
     "transfer-encoding",
     "upgrade",
+    // Not hop-by-hop in RFC 9110, but it negotiates the CLIENT's
+    // connection (100-continue): the forwarder has already read the
+    // whole body, so a forwarded `Expect` would make the sidecar wait
+    // for a continue the client will never send.
+    "expect",
 ];
 
 /// True when `name` must not be copied to an upstream request:

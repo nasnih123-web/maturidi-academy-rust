@@ -209,6 +209,14 @@ pub struct Config {
     /// Sidecar forwarder (ADR-159): overrides every route's timeout
     /// at once when > 0; 0 (default) means the per-route values.
     pub sidecar_timeout_secs: u64,
+    /// Sidecar forwarder: the longest silence allowed between two
+    /// body chunks once the upstream headers have arrived (an idle
+    /// timeout, not a total one — a long SSE answer that keeps
+    /// producing is never cut). 0 (default) means 120 s.
+    pub sidecar_stream_idle_secs: u64,
+    /// Sidecar forwarder: TCP connect timeout, separate from the
+    /// time-to-headers timeout. 0 (default) means 5 s.
+    pub sidecar_connect_timeout_secs: u64,
 }
 
 /// `<redacted>` for a set secret, `<empty>` for an unset one — the
@@ -289,6 +297,11 @@ impl std::fmt::Debug for Config {
             .field("sms_sender", &self.sms_sender)
             .field("sms_provider", &self.sms_provider)
             .field("sidecar_timeout_secs", &self.sidecar_timeout_secs)
+            .field("sidecar_stream_idle_secs", &self.sidecar_stream_idle_secs)
+            .field(
+                "sidecar_connect_timeout_secs",
+                &self.sidecar_connect_timeout_secs,
+            )
             .finish()
     }
 }
@@ -353,6 +366,8 @@ impl Default for Config {
             sms_sender: String::new(),
             sms_provider: "kavenegar".to_string(),
             sidecar_timeout_secs: 0,
+            sidecar_stream_idle_secs: 0,
+            sidecar_connect_timeout_secs: 0,
         }
     }
 }
@@ -451,6 +466,14 @@ impl Config {
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0),
+            sidecar_stream_idle_secs: std::env::var("SIDECAR_STREAM_IDLE_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0),
+            sidecar_connect_timeout_secs: std::env::var("SIDECAR_CONNECT_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0),
         }
     }
 }
@@ -460,6 +483,12 @@ impl Config {
 pub struct AppState {
     pub config: Config,
     pub client: reqwest::Client,
+    /// Client for the sidecar forwarder only: a connect timeout and an
+    /// idle-pool bound but NO total timeout (the forwarder bounds
+    /// time-to-headers and per-chunk idle itself, so a long stream is
+    /// not cut), and no env proxy — the sidecar is a private-network
+    /// service, never reached through an egress proxy.
+    pub sidecar_client: reqwest::Client,
     pub db: Option<Db>,
     pub limiter: Arc<RateLimiter>,
     /// Real request counters for `GET /metrics` (Wave 8 lift).
@@ -493,14 +522,26 @@ impl AppState {
 
     /// Build state with an explicit DB handle (tests).
     pub fn with_db(config: Config, db: Option<Db>) -> Self {
+        let connect_timeout = Duration::from_secs(match config.sidecar_connect_timeout_secs {
+            0 => 5,
+            n => n,
+        });
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .connect_timeout(connect_timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let sidecar_client = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let limiter = Arc::new(RateLimiter::new(config.redis_url.clone()));
         Self {
             config,
             client,
+            sidecar_client,
             db,
             limiter,
             metrics: Arc::new(routes_lift::Metrics::new()),
