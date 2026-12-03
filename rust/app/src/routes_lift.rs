@@ -68,14 +68,15 @@ use crate::{
 /// `http_error` handler, so the body is
 /// `{"error": {"code": "http_error", "message": "Not Found",
 /// "details": {}}, "request_id": "<uuid>"}` — NOT FastAPI's default
-/// `{"detail": "Not Found"}`. `request_id` is fresh per response,
-/// like Python's when no request-id middleware set one.
+/// `{"detail": "Not Found"}`. `request_id` is the request's
+/// `X-Request-ID` (see `http_layers`), like Python's request-id
+/// middleware.
 fn http_error_envelope(status: StatusCode, message: &str) -> Response {
     (
         status,
         Json(json!({
             "error": {"code": "http_error", "message": message, "details": {}},
-            "request_id": Uuid::new_v4().to_string(),
+            "request_id": crate::errors::current_request_id(),
         })),
     )
         .into_response()
@@ -581,8 +582,9 @@ fn not_found_response() -> Response {
 // ===========================================================================
 
 /// One sidecar route's contract: the 503 code when the sidecar is
-/// unset/unreachable/timed-out, the timeout bounding the whole
-/// upstream call, the request-body cap, and the error when the cap is
+/// unset/unreachable/timed-out, the timeout bounding the upstream
+/// call up to its response headers (the body is bounded per chunk by
+/// `SIDECAR_STREAM_IDLE_SECS`, never in total), the request-body cap, and the error when the cap is
 /// exceeded (the Python-equivalent code, answered before any byte
 /// goes upstream).
 struct SidecarRoute {
@@ -683,35 +685,180 @@ async fn forward_to_sidecar(
         .map(|pq| pq.as_str())
         .unwrap_or("/");
     let url = format!("{}{path_and_query}", base.trim_end_matches('/'));
-    let mut request = state
-        .client
-        .request(parts.method.clone(), &url)
-        .timeout(sidecar_timeout(&state.config, route));
+    // `sidecar_client` has no total timeout: time-to-headers is bounded
+    // by `tokio::time::timeout` around `send()` below, and the body by a
+    // per-chunk idle timeout (`idle_guarded`), so a long SSE answer that
+    // keeps producing is never cut mid-stream (audit B4). Connect has
+    // its own short timeout on the client (B6).
+    let mut request = state.sidecar_client.request(parts.method.clone(), &url);
+    // Header hygiene (audit H-6): hop-by-hop headers (Connection,
+    // Keep-Alive, TE, Trailer, Transfer-Encoding, Upgrade, Proxy-*, and
+    // anything `Connection` lists) describe the client's connection,
+    // not this request — the body is now a fixed buffer, so a forwarded
+    // `Transfer-Encoding: chunked` next to reqwest's real length is a
+    // smuggling-shaped request. `Content-Length` is recomputed by
+    // reqwest. Client-sent forwarding headers are dropped and
+    // re-set from the verified client IP, so the sidecar's per-IP
+    // quotas cannot be keyed on an attacker-chosen address.
+    let listed = crate::net::connection_listed(&parts.headers);
     for (name, value) in parts.headers.iter() {
-        if name == header::HOST {
+        if crate::net::strip_from_upstream_request(name, &listed) {
             continue;
         }
         request = request.header(name, value);
     }
-    let upstream = match request.body(bytes).send().await {
-        Ok(r) => r,
-        Err(_) => return sidecar_unavailable(route.code),
+    let peer = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    if let Some(ip) = crate::net::client_ip(&parts.headers, peer, &state.config.trusted_proxies) {
+        request = request.header("x-forwarded-for", ip.clone());
+        request = request.header("x-real-ip", ip);
+    }
+    let proto = forwarded_proto(&parts, peer, &state.config.trusted_proxies);
+    request = request.header("x-forwarded-proto", proto);
+    let send = request.body(bytes).send();
+    let upstream = match tokio::time::timeout(sidecar_timeout(&state.config, route), send).await {
+        Ok(Ok(r)) => r,
+        // Connect refused/timed out, DNS failure, reset, or no headers
+        // within the route timeout: the route's 503 envelope.
+        Ok(Err(_)) | Err(_) => return sidecar_unavailable(route.code),
     };
     let status = upstream.status();
     let headers = upstream.headers().clone();
+    // A gateway-shaped failure without a JSON body (an edge's HTML
+    // "Application failed to respond" 502, a crashed uvicorn, a 504)
+    // carries no `{"error": ...}` envelope: answer the route's 503
+    // instead (audit B5). 4xx and JSON 5xx from the sidecar itself are
+    // the sidecar's real answer and pass through verbatim.
+    if is_gateway_failure(status, &headers) {
+        tracing::warn!(
+            status = status.as_u16(),
+            code = route.code,
+            "sidecar gateway failure"
+        );
+        return sidecar_unavailable(route.code);
+    }
+    let is_sse = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("text/event-stream")
+        });
     let mut builder = Response::builder().status(status);
+    let listed = crate::net::connection_listed(&headers);
     for (name, value) in headers.iter() {
-        if name == header::CONTENT_LENGTH
-            || name == header::TRANSFER_ENCODING
-            || name == header::CONNECTION
-        {
+        if crate::net::strip_from_downstream_response(name, &listed) {
             continue;
         }
         builder = builder.header(name, value);
     }
+    let idle = sidecar_stream_idle(&state.config);
     builder
-        .body(Body::from_stream(upstream.bytes_stream()))
+        .body(Body::from_stream(idle_guarded(
+            upstream.bytes_stream(),
+            idle,
+            is_sse,
+            route.code,
+        )))
         .unwrap_or_else(|_| sidecar_unavailable(route.code))
+}
+
+/// Default idle bound between two upstream body chunks (B4). Python's
+/// own `ai.stream_timeout_s` defaults to 60 s; 120 s leaves room for
+/// its retrieval step before the first token.
+const SIDECAR_STREAM_IDLE_DEFAULT_SECS: u64 = 120;
+
+fn sidecar_stream_idle(config: &Config) -> Duration {
+    Duration::from_secs(match config.sidecar_stream_idle_secs {
+        0 => SIDECAR_STREAM_IDLE_DEFAULT_SECS,
+        n => n,
+    })
+}
+
+/// True for an upstream 502/503/504 whose body is not JSON — a proxy
+/// or crash page, not the sidecar's own error envelope.
+pub(crate) fn is_gateway_failure(status: StatusCode, headers: &axum::http::HeaderMap) -> bool {
+    let gateway = matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    );
+    if !gateway {
+        return false;
+    }
+    let json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase())
+        .is_some_and(|v| v.contains("application/json") || v.contains("+json"));
+    !json
+}
+
+/// Wrap the upstream body in a per-chunk idle timeout. A stream that
+/// keeps producing runs as long as it likes; one that goes silent for
+/// `idle`, or errors after the headers were sent, ends:
+/// - `text/event-stream`: with a final `data: {"type":"error",...}`
+///   event (the shape Python's fatwa SSE uses for a mid-stream provider
+///   error) and `data: [DONE]`, so the client sees a clean end;
+/// - anything else: with a body error, so the client's connection is
+///   aborted instead of receiving a silently truncated "complete" body.
+fn idle_guarded<S>(
+    inner: S,
+    idle: Duration,
+    is_sse: bool,
+    code: &'static str,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let inner = Box::pin(inner);
+    futures_util::stream::unfold(Some(inner), move |state| async move {
+        let mut inner = state?;
+        match tokio::time::timeout(idle, inner.next()).await {
+            Ok(Some(Ok(chunk))) => Some((Ok(chunk), Some(inner))),
+            Ok(None) => None,
+            Ok(Some(Err(_))) | Err(_) => {
+                tracing::warn!(code, "sidecar body stalled or failed after headers");
+                if is_sse {
+                    let event = serde_json::json!({"type": "error", "error": code});
+                    let tail = format!("data: {event}\n\ndata: [DONE]\n\n");
+                    Some((Ok(bytes::Bytes::from(tail)), None))
+                } else {
+                    Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "sidecar body stalled",
+                        )),
+                        None,
+                    ))
+                }
+            }
+        }
+    })
+}
+
+/// `X-Forwarded-Proto` for the sidecar: the client's value only when
+/// it came through a trusted proxy, otherwise `http` (the scheme this
+/// listener speaks).
+fn forwarded_proto(
+    parts: &axum::http::request::Parts,
+    peer: Option<std::net::SocketAddr>,
+    trusted: &crate::net::TrustedProxies,
+) -> &'static str {
+    let via_trusted = trusted.hops() > 0 || peer.is_some_and(|p| trusted.is_trusted(&p.ip()));
+    let claimed = parts
+        .headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .map(|v| v.trim().to_ascii_lowercase());
+    match (via_trusted, claimed.as_deref()) {
+        (true, Some("https")) => "https",
+        _ => "http",
+    }
 }
 
 enum CappedRead {
@@ -895,19 +1042,110 @@ async fn fetch_recent_events(db: &Db, limit: usize) -> Vec<StoredEvent> {
     events
 }
 
+/// Default overlap window of the outbox poller, in seconds
+/// (`REALTIME_POLL_OVERLAP_SECS`).
+const POLL_OVERLAP_DEFAULT_SECS: f64 = 30.0;
+/// First page size of a poll; doubled (up to [`POLL_PAGE_MAX`]) while a
+/// page does not reach back to the window's lower bound.
+const POLL_PAGE_START: usize = 200;
+const POLL_PAGE_MAX: usize = 10_000;
+
+fn poll_overlap() -> chrono::Duration {
+    let secs = std::env::var("REALTIME_POLL_OVERLAP_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .unwrap_or(POLL_OVERLAP_DEFAULT_SECS);
+    chrono::Duration::milliseconds((secs * 1000.0) as i64)
+}
+
+/// Delivery cursor of the outbox poller (rust-code audit M-6).
+///
+/// `created_at` is stamped in Rust *before* the INSERT, so rows do not
+/// become visible in `created_at` order: a request stamped at t1 can
+/// commit after one stamped at t2 > t1, and replicas' clocks differ. A
+/// single `(created_at, event_id)` high-watermark therefore dropped the
+/// late row for good. Instead every poll re-reads an overlap window
+/// (`now - overlap`, never before the spawn instant — ADR-168) and
+/// de-duplicates by `event_id` against the events already delivered in
+/// that window. A row is delivered exactly once as long as it commits
+/// within `overlap` of its own timestamp.
+struct PollCursor {
+    /// Rows stamped before the poller spawned are never delivered.
+    floor: DateTime<Utc>,
+    overlap: chrono::Duration,
+    /// Events delivered whose `created_at` is still inside the window.
+    seen: HashMap<Uuid, DateTime<Utc>>,
+}
+
+impl PollCursor {
+    fn new(floor: DateTime<Utc>, overlap: chrono::Duration) -> Self {
+        Self {
+            floor,
+            overlap,
+            seen: HashMap::new(),
+        }
+    }
+
+    fn lower_bound(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        std::cmp::max(self.floor, now - self.overlap)
+    }
+
+    /// From one poll's rows (oldest first), the events not delivered
+    /// yet, in order. Records them as delivered and forgets deliveries
+    /// that have left the window.
+    fn take_new(&mut self, rows: Vec<StoredEvent>, now: DateTime<Utc>) -> Vec<StoredEvent> {
+        let lower = self.lower_bound(now);
+        let mut fresh = Vec::new();
+        for stored in rows {
+            if stored.created_at < lower {
+                continue;
+            }
+            if self.seen.contains_key(&stored.event.event_id) {
+                continue;
+            }
+            self.seen.insert(stored.event.event_id, stored.created_at);
+            fresh.push(stored);
+        }
+        self.seen.retain(|_, created_at| *created_at >= lower);
+        fresh
+    }
+}
+
+/// Every row inside the poll window, oldest first: pages from the
+/// newest row backwards, growing the page until it reaches `lower` (or
+/// the table runs out), so a burst larger than one page is not lost.
+async fn fetch_window(db: &Db, lower: DateTime<Utc>) -> Vec<StoredEvent> {
+    let mut limit = POLL_PAGE_START;
+    loop {
+        let rows = fetch_recent_events(db, limit).await;
+        let reaches_back = rows.len() < limit || rows.first().is_none_or(|e| e.created_at < lower);
+        if reaches_back {
+            return rows;
+        }
+        if limit >= POLL_PAGE_MAX {
+            tracing::warn!(
+                "realtime poller: more than {POLL_PAGE_MAX} events inside the overlap window; \
+                 the oldest may be skipped"
+            );
+            return rows;
+        }
+        limit = (limit * 4).min(POLL_PAGE_MAX);
+    }
+}
+
 /// The outbox poller: one per `AppState` (guarded by
 /// `poller_started`, so the test harness's repeated `build_router`
-/// calls never fan an event out twice). Its watermark starts at the
-/// spawn instant (ADR-168): the cutoff is captured synchronously in
-/// `spawn_realtime_poller` as `(spawned_at, Uuid::nil())`, so any
-/// row created after spawn is delivered even if the spawned task's
-/// first poll runs seconds late (the old code captured the newest
-/// row inside the task, which silently dropped any event inserted
-/// before that first poll — the wave8_pg_smoke CI failure). It then
-/// polls every `dispatcher_poll_interval` seconds for newer rows and
-/// broadcasts them. `emit_event` is the only writer, so polling the
-/// outbox is the whole delivery path — exactly the role Python's
-/// dispatcher bus plays for `broadcast_event`.
+/// calls never fan an event out twice). Its floor is the spawn instant
+/// (ADR-168): the cutoff is captured synchronously in
+/// `spawn_realtime_poller`, so any row created after spawn is delivered
+/// even if the spawned task's first poll runs seconds late. Each tick
+/// (`dispatcher_poll_interval` seconds) re-reads the overlap window and
+/// broadcasts the rows not yet delivered ([`PollCursor`]), so a row
+/// that commits after a newer one is still delivered, once.
+/// `emit_event` is the only writer, so polling the outbox is the whole
+/// delivery path — exactly the role Python's dispatcher bus plays for
+/// `broadcast_event`.
 pub fn spawn_realtime_poller(state: &AppState) {
     let Some(db) = state.db.clone() else {
         return;
@@ -919,28 +1157,18 @@ pub fn spawn_realtime_poller(state: &AppState) {
     let interval = Duration::from_secs_f64(state.config.dispatcher_poll_interval.max(0.05));
     // ADR-168: capture the cutoff synchronously, before spawning.
     // The task's first poll may run seconds after spawn (on a
-    // single-thread runtime a synchronous block — e.g. the argon2
-    // register/login hashes in the tests — delays it past inserts),
-    // so the watermark must be a time, not the newest row at first
-    // poll: with a nil-UUID tiebreak, every row created after spawn
-    // is strictly newer than the cutoff and gets delivered. Rows
-    // created before spawn are skipped, as before. (A row created
-    // within the same microsecond as spawn — PG stores TIMESTAMPTZ
-    // at microsecond precision — is at most a 1 µs race window, and
-    // delivering such a row once is harmless.)
+    // single-thread runtime a synchronous block can delay it past
+    // inserts), so the floor must be a time, not the newest row at
+    // first poll. Rows created before spawn are skipped, as before.
     let spawned_at = Utc::now();
+    let overlap = poll_overlap();
     tokio::spawn(async move {
-        let mut watermark: Option<(DateTime<Utc>, Uuid)> = Some((spawned_at, Uuid::nil()));
+        let mut cursor = PollCursor::new(spawned_at, overlap);
         loop {
             tokio::time::sleep(interval).await;
-            for stored in fetch_recent_events(&db, 200).await {
-                let key = (stored.created_at, stored.event.event_id);
-                if let Some(wm) = watermark {
-                    if key <= wm {
-                        continue;
-                    }
-                }
-                watermark = Some(key);
+            let now = Utc::now();
+            let rows = fetch_window(&db, cursor.lower_bound(now)).await;
+            for stored in cursor.take_new(rows, now) {
                 let _ = hub.sender.send(stored.event);
             }
         }
@@ -1395,7 +1623,13 @@ async fn run_ws_client(
                         }
                     }
                     Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        // The client fell behind the broadcast buffer and
+                        // lost events: tell it to resync (re-subscribe with
+                        // its last event id to replay from the DB) instead
+                        // of silently continuing (rust-code audit M-6).
+                        send_json(&mut socket, json!({"type": "resync", "missed": missed})).await;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -1488,4 +1722,73 @@ pub async fn ws_events(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod poll_cursor_tests {
+    use super::*;
+
+    fn ev(id: u128, at: DateTime<Utc>) -> StoredEvent {
+        StoredEvent {
+            event: WsEvent {
+                event_id: Uuid::from_u128(id),
+                event_type: "t.x".into(),
+                aggregate_type: "t".into(),
+                aggregate_id: "1".into(),
+                payload: Value::Null,
+                schema_version: 1,
+                created_at: at.to_rfc3339(),
+            },
+            created_at: at,
+        }
+    }
+
+    fn ids(events: &[StoredEvent]) -> Vec<u128> {
+        events.iter().map(|e| e.event.event_id.as_u128()).collect()
+    }
+
+    #[test]
+    fn late_commit_of_older_row_is_still_delivered_once() {
+        let t0 = Utc::now();
+        let mut cur = PollCursor::new(t0, chrono::Duration::seconds(30));
+        let t1 = t0 + chrono::Duration::milliseconds(10);
+        let t2 = t0 + chrono::Duration::milliseconds(20);
+        // B (t2) commits first; A (t1) is still in flight.
+        let now = t0 + chrono::Duration::seconds(1);
+        assert_eq!(ids(&cur.take_new(vec![ev(2, t2)], now)), vec![2]);
+        // A commits late: the old high-watermark (t2) would drop it.
+        let now = t0 + chrono::Duration::seconds(2);
+        let got = cur.take_new(vec![ev(1, t1), ev(2, t2)], now);
+        assert_eq!(ids(&got), vec![1]);
+        // Re-reading the window delivers nothing twice.
+        let now = t0 + chrono::Duration::seconds(3);
+        assert!(cur.take_new(vec![ev(1, t1), ev(2, t2)], now).is_empty());
+    }
+
+    #[test]
+    fn rows_before_spawn_and_outside_window_are_skipped_and_pruned() {
+        let t0 = Utc::now();
+        let mut cur = PollCursor::new(t0, chrono::Duration::seconds(30));
+        let before = t0 - chrono::Duration::seconds(1);
+        let now = t0 + chrono::Duration::seconds(1);
+        assert!(cur.take_new(vec![ev(9, before)], now).is_empty());
+        let t1 = t0 + chrono::Duration::seconds(1);
+        assert_eq!(ids(&cur.take_new(vec![ev(1, t1)], now)), vec![1]);
+        assert_eq!(cur.seen.len(), 1);
+        // Far later: the delivered row has left the window and is forgotten.
+        let later = t0 + chrono::Duration::seconds(120);
+        assert!(cur.take_new(vec![], later).is_empty());
+        assert!(cur.seen.is_empty());
+    }
+
+    #[test]
+    fn same_timestamp_rows_are_all_delivered() {
+        let t0 = Utc::now();
+        let mut cur = PollCursor::new(t0, chrono::Duration::seconds(30));
+        let t = t0 + chrono::Duration::milliseconds(5);
+        let now = t0 + chrono::Duration::seconds(1);
+        assert_eq!(ids(&cur.take_new(vec![ev(5, t)], now)), vec![5]);
+        // Another row with the identical stamp but a smaller id commits later.
+        assert_eq!(ids(&cur.take_new(vec![ev(3, t), ev(5, t)], now)), vec![3]);
+    }
 }

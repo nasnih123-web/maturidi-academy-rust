@@ -185,8 +185,8 @@ async fn grant(env: &Env, user_id: &str, keys: &[&str]) {
         if existing.is_none() {
             env.db
                 .execute(
-                    "INSERT INTO permissions (id, key, created_at) VALUES (?, ?, ?)",
-                    &[perm_id.into_arg(), (*key).into_arg(), now.into_arg()],
+                    "INSERT INTO permissions (id, key) VALUES (?, ?)",
+                    &[perm_id.into_arg(), (*key).into_arg()],
                 )
                 .await
                 .unwrap();
@@ -201,8 +201,12 @@ async fn grant(env: &Env, user_id: &str, keys: &[&str]) {
     }
     env.db
         .execute(
-            "INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)",
-            &[as_uuid(user_id).into_arg(), role_id.into_arg()],
+            "INSERT INTO user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
+            &[
+                as_uuid(user_id).into_arg(),
+                role_id.into_arg(),
+                chrono::Utc::now().into_arg(),
+            ],
         )
         .await
         .unwrap();
@@ -478,7 +482,7 @@ async fn admin_dead_letter_retry() {
     let event_id = Uuid::new_v4();
     env.db
         .execute(
-            "INSERT INTO domain_events (event_id, aggregate_type, aggregate_id, event_type, payload, schema_version, source_client, created_at, failed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO domain_events (event_id, aggregate_type, aggregate_id, event_type, payload, schema_version, source_client, created_at, failed_at, retry_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 5)",
             &[
                 event_id.into_arg(),
                 "platform".into_arg(),
@@ -1231,10 +1235,11 @@ async fn admin_roles() {
     let (victim_id, _, _) = register_user(&env, "victim@example.com").await;
     env.db
         .execute(
-            "INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)",
+            "INSERT INTO user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
             &[
                 as_uuid(&victim_id).into_arg(),
                 as_uuid(&staffed_id).into_arg(),
+                chrono::Utc::now().into_arg(),
             ],
         )
         .await
@@ -1447,7 +1452,9 @@ async fn admin_users_lifecycle() {
     let now = Utc::now();
     env.db
         .execute(
-            "INSERT INTO donations (id, donor_id, amount, currency, status, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            // gateway / gateway_reference / payment_intent_id are NOT NULL
+            // in the Alembic schema (and TEST_SCHEMA since ADR-186).
+            "INSERT INTO donations (id, donor_id, amount, currency, status, created_at, gateway, gateway_reference, payment_intent_id) VALUES (?, ?, ?, ?, ?, ?, 'zarinpal', 'ref-test', ?)",
             &[
                 Uuid::new_v4().into_arg(),
                 as_uuid(&user_id).into_arg(),
@@ -1455,6 +1462,7 @@ async fn admin_users_lifecycle() {
                 "IRR".into_arg(),
                 "succeeded".into_arg(),
                 now.into_arg(),
+                Uuid::new_v4().into_arg(),
             ],
         )
         .await
@@ -1633,8 +1641,12 @@ async fn admin_users_guards() {
     let sa_id = body["id"].as_str().unwrap().to_string();
     env.db
         .execute(
-            "INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)",
-            &[as_uuid(&admin_id).into_arg(), as_uuid(&sa_id).into_arg()],
+            "INSERT INTO user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
+            &[
+                as_uuid(&admin_id).into_arg(),
+                as_uuid(&sa_id).into_arg(),
+                chrono::Utc::now().into_arg(),
+            ],
         )
         .await
         .unwrap();

@@ -3528,8 +3528,9 @@ pub async fn list_ai_sources(
 }
 
 /// `POST /api/v1/admin/content/ai-sources/{domain}/{content_type}/{item_id}/reindex`
-/// — 202, run `queued`, `enqueued: false` (ADR-022 precedent: no ARQ
-/// worker in the Rust binary, so nothing is really queued).
+/// — 202, run `queued`; enqueued to the Python `ai` worker as
+/// `ingest_knowledge_run` when `JOB_BRIDGE=arq` (ADR-188), otherwise
+/// `enqueued: false` (ADR-022 precedent).
 pub async fn reindex_ai_source(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3577,15 +3578,20 @@ pub async fn reindex_ai_source(
     db.execute(
         "INSERT INTO ingestion_runs (id, source_type, status, stats, started_at, finished_at, \
          created_at) VALUES (?, 'file', 'queued', ?, NULL, NULL, ?)",
-        &[run_id.into_arg(), stats.into_arg(), utc_now().into_arg()],
+        &[
+            run_id.into_arg(),
+            stats.clone().into_arg(),
+            utc_now().into_arg(),
+        ],
     )
     .await?;
+    let enqueued = crate::routes_fatwa::enqueue_ingestion_run(&state, db, run_id, stats).await?;
     emit_event(
         db,
         "ingestion_run",
         &run_id.to_string(),
         "ingestion.run_triggered",
-        json!({ "source_type": "file", "enqueued": false }),
+        json!({ "source_type": "file", "enqueued": enqueued }),
     )
     .await?;
     let (ip, ua) = client_ip_ua(&headers, peer, &state);

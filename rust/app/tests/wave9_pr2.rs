@@ -298,3 +298,73 @@ async fn wave9_pr2_pg_smoke() {
         .await
         .expect("drop vector table");
 }
+
+/// ADR-188 — the ARQ bridge writes `arq:job:<id>` (pickle, 1-day TTL)
+/// and `ZADD <queue> <ms> <id>` exactly as `ArqRedis.enqueue_job`.
+/// Off by default: `JOB_BRIDGE` unset -> no write, `None`.
+#[tokio::test]
+async fn wave9_pr2_arq_bridge_enqueue() {
+    let Some(url) = redis_url() else {
+        eprintln!("wave9_pr2_arq_bridge_enqueue: REDIS_URL unset, skipping (CI must set it)");
+        return;
+    };
+    let off = AppState::with_db(test_config(&url), None);
+    assert!(
+        maturidi_api_rs::jobs::enqueue(&off, "analytics", "noop", &[], &[])
+            .await
+            .is_none()
+    );
+
+    let mut cfg = test_config(&url);
+    cfg.job_bridge = "arq".to_string();
+    let on = AppState::with_db(cfg, None);
+    // An unknown queue is refused, never written.
+    assert!(
+        maturidi_api_rs::jobs::enqueue(&on, "nope", "noop", &[], &[])
+            .await
+            .is_none()
+    );
+    let id = maturidi_api_rs::jobs::enqueue(
+        &on,
+        "analytics",
+        "wave9_pr2_probe",
+        &[maturidi_api_rs::jobs::ArqArg::Str("x".into())],
+        &[],
+    )
+    .await
+    .expect("enqueued");
+    assert_eq!(id.len(), 32);
+    let mut conn = redis_conn(&url).await;
+    let key = format!("arq:job:{id}");
+    let raw: Vec<u8> = redis::cmd("GET")
+        .arg(&key)
+        .query_async(&mut conn)
+        .await
+        .expect("GET");
+    assert_eq!(&raw[..2], &[0x80, 0x02]);
+    assert!(raw.windows(15).any(|w| w == b"wave9_pr2_probe"));
+    let pttl: i64 = redis::cmd("PTTL")
+        .arg(&key)
+        .query_async(&mut conn)
+        .await
+        .expect("PTTL");
+    assert!(pttl > 86_000_000 && pttl <= 86_400_000, "pttl {pttl}");
+    let score: Option<f64> = redis::cmd("ZSCORE")
+        .arg("analytics")
+        .arg(&id)
+        .query_async(&mut conn)
+        .await
+        .expect("ZSCORE");
+    assert!(score.unwrap_or(0.0) > 1.7e12);
+    let _: () = redis::cmd("ZREM")
+        .arg("analytics")
+        .arg(&id)
+        .query_async(&mut conn)
+        .await
+        .expect("ZREM");
+    let _: () = redis::cmd("DEL")
+        .arg(&key)
+        .query_async(&mut conn)
+        .await
+        .expect("DEL");
+}

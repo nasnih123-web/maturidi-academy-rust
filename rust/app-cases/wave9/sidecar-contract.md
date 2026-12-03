@@ -25,12 +25,33 @@ each route against the real sidecar instead of a mock.
   attempt, a transcribe/ask consumes AI quota, a fatwa ask starts an
   LLM run. A retry could double-charge or double-record. One attempt;
   on failure the honest 503 below.
-- **Timeouts are per-route** (below) and bound the whole upstream
-  call, streaming included. A timeout is a 503 with the route's code,
-  never a 502 and never a partial body. `SIDECAR_TIMEOUT_SECS` (env,
-  seconds, `0` = per-route defaults) overrides every route's timeout
-  at once — an operations knob and the knob the tests use to prove
-  the timeout path without waiting minutes.
+- **Timeouts (ADR-187).** Three separate bounds:
+  - **connect** — `SIDECAR_CONNECT_TIMEOUT_SECS` (env, seconds,
+    `0` = 5 s). A dead or black-holed sidecar answers the 503 within
+    this bound, not the route timeout.
+  - **time to response headers** — per-route (table below).
+    `SIDECAR_TIMEOUT_SECS` (env, seconds, `0` = per-route defaults)
+    overrides every route at once — an operations knob and the knob the
+    tests use. No headers in time → 503 with the route's code, never a
+    502 and never a partial body.
+  - **body idle** — `SIDECAR_STREAM_IDLE_SECS` (env, seconds,
+    `0` = 120 s): the longest silence allowed between two body chunks.
+    There is **no total body timeout**: a long SSE answer that keeps
+    producing is never cut. On a stall (or an upstream error after the
+    headers) an SSE stream ends with
+    `data: {"type":"error","error":"<route code>"}` then
+    `data: [DONE]`; any other body is aborted (connection error), never
+    delivered silently truncated.
+- **Gateway failures become the standard envelope (ADR-187).** An
+  upstream 502/503/504 whose `Content-Type` is not JSON (an edge's HTML
+  error page, a crashed uvicorn) is answered as the route's 503
+  `{"error":{"code":"<route code>","message":"سرویس جانبی در دسترس نیست"}}`.
+  The sidecar's own JSON 5xx and every 4xx pass through verbatim.
+- **Stripped request headers**: `Host`, the hop-by-hop set
+  (`Connection`, `Keep-Alive`, `TE`, `Trailer`, `Transfer-Encoding`,
+  `Upgrade`, `Proxy-*`, anything `Connection` lists), `Content-Length`,
+  and `Expect` — the forwarder has already read the whole body, so a
+  forwarded `100-continue` would make the sidecar wait for nothing.
 - **Body caps are enforced by the forwarder before any byte is sent
   upstream**, so a malicious client cannot make the Rust process
   buffer or forward an unbounded body. Over-cap answers carry the
@@ -100,3 +121,32 @@ tests prove the forwarder; only staging proves the pair.
 - No retries (was: also none — now stated as a rule, not an
   accident, because a future "add retries" change must confront the
   idempotency argument above).
+
+## Environment (ADR-187/188)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SIDECAR_URL` | unset | Internal URL of the Python sidecar (`http://sidecar:8000` in compose). Unset → every route's 503. |
+| `SIDECAR_TIMEOUT_SECS` | `0` (per-route) | Time-to-headers override for every route. |
+| `SIDECAR_CONNECT_TIMEOUT_SECS` | `0` (= 5 s) | TCP connect bound. |
+| `SIDECAR_STREAM_IDLE_SECS` | `0` (= 120 s) | Per-chunk body idle bound; no total body bound. |
+| `JOB_BRIDGE` | unset (off) | `arq` → triggers enqueue ARQ jobs for the Python workers (ADR-188). |
+
+## Database URL — one database, two spellings
+
+The Rust binary and the Python sidecar/workers/migrations must point at
+the **same** Postgres database, but each driver wants its own URL form:
+
+- Rust (`DATABASE_URL` of the Rust service): `postgres://user:pw@host:5432/db`
+- Python (`DATABASE_URL` of the sidecar, workers and the `migrate`
+  one-off): `postgresql+asyncpg://user:pw@host:5432/db` — SQLAlchemy's
+  async driver; a plain `postgres://` makes the Python app fail at
+  startup.
+
+The secrets that sign or encrypt shared data — `JWT_SECRET`,
+`ENCRYPTION_KEY` (+ any `ENCRYPTION_KEY_*` rotation keys) and
+`STORAGE_SIGNING_SECRET` (+ rotation) — must be byte-identical on both
+sides: a token issued by Rust is verified by the sidecar (it enforces
+auth on the forwarded routes), and a value encrypted by one is read by
+the other. `docker-compose.yml` + `.env.compose.example` at the repo
+root wire all of this for a local/CI stack (ADR-189).

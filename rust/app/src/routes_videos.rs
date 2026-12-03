@@ -1595,8 +1595,9 @@ pub async fn admin_subtitle_statuses(
 }
 
 /// `POST /api/v1/admin/videos/{item_id}/subtitles/generate` — 202.
-/// Rows go `pending`; `enqueued: false` always (ADR-045 — no ARQ
-/// enqueue from Rust, the Wave 3 ingest precedent).
+/// Rows go `pending`; `generate_subtitles(item_id)` is enqueued on the
+/// `media` queue through the ARQ bridge (ADR-188), else
+/// `enqueued: false` (ADR-045 precedent).
 pub async fn admin_subtitle_generate(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1646,12 +1647,14 @@ pub async fn admin_subtitle_generate(
         ua.as_deref(),
     )
     .await?;
+    let enqueued =
+        crate::routes_library::enqueue_media_job(&state, "generate_subtitles", item.id).await;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "item_id": item.id.to_string(),
             "statuses": statuses,
-            "enqueued": false,
+            "enqueued": enqueued,
         })),
     ))
 }

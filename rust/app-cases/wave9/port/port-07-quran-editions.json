@@ -1,0 +1,27 @@
+{
+  "case": "port-07 GET /quran/surah/{n}?editions= (original PR #197, ADR-184)",
+  "description": "Comma-separated edition ids; only those are fetched. Bad characters -> 422 invalid_edition; none known -> 422 unknown_edition.",
+  "steps": [
+    {
+      "method": "GET",
+      "path": "/api/v1/quran/surah/1?editions=quran-uthmani",
+      "auth": "none",
+      "expected_status": 200,
+      "expected": {
+        "edition_ids": [
+          "quran-uthmani"
+        ],
+        "editions_per_ayah": 1
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/quran/surah/1?editions=no.such-edition",
+      "auth": "none",
+      "expected_status": 422,
+      "expected": {
+        "error_code": "unknown_edition"
+      }
+    }
+  ]
+}

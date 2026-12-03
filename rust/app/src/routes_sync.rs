@@ -335,8 +335,10 @@ async fn get_tombstone(
     match row {
         None => Ok(None),
         Some(r) => {
-            let v: i32 = r.try_get("version")?;
-            Ok(Some(i64::from(v)))
+            // `sync_tombstones.version` is BIGINT in the Alembic schema
+            // (ADR-186) — decode as i64 on both backends.
+            let v: i64 = r.try_get("version")?;
+            Ok(Some(v))
         }
     }
 }

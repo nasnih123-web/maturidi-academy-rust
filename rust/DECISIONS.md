@@ -1235,6 +1235,7 @@ Status: accepted
 Context: Python's `_notify_task_event` calls real senders (`CHANNEL_SENDERS`) that return `(ok, err)`. The Rust mailer is still the Wave 2 stub (`mail.rs`, ADR-015): `send_email`/`send_sms` log and return `()`, so there is no delivery signal to honour.
 Decision: Mirror the admin broadcast's established Rust behaviour: email counts as delivered when the user has an email address, SMS when they have a phone number; a missing address/phone is an honest non-delivery; push is never configured. `in_app` always writes the `notifications` row. `notified` in the due cycle counts only rows where at least one channel delivered under these rules.
 Consequences: In tests (no `SMTP_HOST`/`SMS_API_KEY`), only `in_app` delivers — which is what the tests assert. When a real mailer lands, this helper must switch to its `(ok, err)` signal; the `delivered` semantics in `task.due_soon` events will then become real.
+Amendment (2026-12-02, chore/cutover-and-schema): the stub premise is gone. ADR-158 replaced the ADR-015 stub mailer with real Resend / SMTP / Kavenegar transports, and `notify_task_event` (`routes_projects.rs`) now counts email/SMS as delivered only when the send returns `Ok` — the switch this ADR's Consequences asked for has happened. "Delivered when the user has an address/phone" no longer applies; a missing address/phone or a failed send is an honest non-delivery, `in_app` still always writes its row. Still true and recorded, not changed: `channel_configured("email")` mirrors Python's `CHANNEL_CONFIGURED` and checks only `SMTP_HOST`, so a Resend-only deployment reports email as not configured in that helper even though `send_email` would use Resend. Proving a real delivery remains blocker #1.
 
 ## ADR-144: Staff-reader gate skips the privileged-2FA enrolment check; writes use full `require_permission` (decided by Dash per ADR-010, 2026-11-22)
 Status: accepted
@@ -1339,6 +1340,7 @@ Decision:
 - `scripts/alembic-check.sh` proves the checkout is the locked base by TREE hash (`LOCKED_TREE=73422149c202d8b4e0a4a1c0bcc8dba3f79239f0`), not commit SHA: a merge of the same parents is content-identical, so its tree hash must match. The script's old `LOCKED_BASE_SHA` assertion is replaced, not kept alongside.
 - This corrects ADR-151's checkout mechanism; ADR-151's assertions (single head `f2a3b4c5d6e7`, 50 revisions, 120 tables, `/ready` against the migrated schema) are unchanged. Verified locally: the script passes against the `rust-base` checkout (same tree) and the CI merge reproduces that tree.
 Consequences: the `alembic` gate is reproducible in CI without ever writing to the original repo. If either PR head moves on GitHub, the merge reproduces a different tree and the gate fails honestly instead of silently testing the wrong base.
+Amendment (2026-12-02, ADR-169): the re-merge is no longer needed. The original repo's own merge of PR #194 on `main`, `b6b7217a35ebb11e187f7de492a711b773682f81` (parents `99f78b5` + `e22b71d`), exists on GitHub and has tree `73422149c202d8b4e0a4a1c0bcc8dba3f79239f0` — the same tree as the local-only `5d1cb02` (verified 2026-12-02 with `git log -1 --format=%T` in a clone of the original; the commit is contained in `origin/main`). CI now checks out that commit directly by SHA (`LOCKED_COMMIT` in `scripts/locked-base.env`). The decision this ADR made — identity is proven by TREE hash — is unchanged and still enforced by `alembic-check.sh` and `release-migrate.sh`; only the checkout mechanism (fetch `refs/pull/193|194/head` + two `--no-ff` merges on `9154d17`) is retired. The hardcoded `LOCKED_TREE` / `ALEMBIC_HEAD` job env is removed: both come from the file.
 
 ## ADR-156: Two CI workflow bugs found by the gates themselves (decided by Dash per ADR-010, 2026-11-23)
 Status: accepted
@@ -1481,3 +1483,129 @@ Decision:
 - The regression test is the second pg smoke in `wave8_lift.rs`, and the two share one DB and both drop/re-create the schema — so both pg tests in the file hold a `PG_SMOKE_LOCK` (tokio mutex) for their whole body; without it a plain parallel `cargo test --test wave8_lift` fails one of them in `init_test_schema` (reproduced 3/3 before the lock, 3/3 green after, in both parallel and sequential modes).
 - The wait budget is never raised again as a fix for this test.
 Consequences: the poller's delivery guarantee is now "everything created after the poller starts", independent of when the spawned task first runs. The fix is in the binary (`src/`), not the test — production WS delivery had the same latent race (an event inserted between poller spawn and its first poll was silently dropped); the test only made it visible.
+
+## ADR-169: One locked-base file; cutover.sh reconciled with the binary's storage, mail and head rules (decided by Dash per ADR-010, 2026-12-02)
+Status: accepted
+Context: the locked base (commit, tree, Alembic head) was hardcoded in four places (`cutover.sh`, `alembic-check.sh`, two CI env blocks) and drifted in wording between them. Worse, `cutover.sh` Step 1 still followed ADR-015: it failed any `STORAGE_PROVIDER` but `local` while the binary (ADR-162) exits 1 on `local` in production — no production config could pass both (blocker #15) — and it described mail/SMS as a stub although ADR-158 made them real.
+Decision:
+- `scripts/locked-base.env` is the single source: `LOCKED_COMMIT=b6b7217…` (see the ADR-155 amendment), `LOCKED_TREE=73422149…`, `ALEMBIC_HEAD=f2a3b4c5d6e7`. Plain `KEY=value`, full SHAs; every script and CI job reads it. A re-lock edits these three lines and adds an ADR.
+- `cutover.sh` Step 1 mirrors `storage::validate_storage_config` exactly (s3/minio with public endpoints, key lengths, bucket name, signing secret ≥ 32 and ≠ `JWT_SECRET`; `local` is NO-GO in production). Unset mail/SMS is DEGRADED (honest failure, ADR-158), not "stub". Step 4 reads the expected head from the file and points at `release-migrate.sh` / blocker #14 on mismatch, never at a downgrade.
+- Proven by `wave9_pr1.rs` tests running the script with `--env-only` on fake, uncontacted values (S3 production config → exit 0; local → 1; each storage rule; mail unset → 2; head read from a copied locked-base file).
+Consequences: closes blocker #15 once CI is green. A re-lock (blocker #14) is a one-file change plus its ADR.
+
+## ADR-170: TEST_SCHEMA drift against the migrated schema is measured in CI, baselined, never hidden (decided by Dash per ADR-010, 2026-12-02)
+Status: accepted
+Context: every Rust test, including the Postgres smokes, runs on the hand-written `TEST_SCHEMA` (`db.rs`). Production runs on the original's Alembic schema. Nothing compared them, so a column the Rust code writes but production lacks (or a NOT NULL production column Rust never fills) would first fail in staging.
+Decision:
+- New CI job `schema-migrated`, deliberately NOT a required check: migrate a fresh pgvector DB with `release-migrate.sh` (ADR-171), run `cutover.sh` against it, run `scripts/schema-diff.py` (TEST_SCHEMA applied to a scratch DB vs the migrated DB: missing tables/columns, type families, nullability, required-unmapped columns; CHECK constraints and extra tables informational), then `scripts/pg-smoke-migrated.sh` (every PG smoke on the migrated schema).
+- `PG_SMOKE_SCHEMA=migrated` (debug builds only, `#[cfg(debug_assertions)]`, compiled out of the release image) makes `init_test_schema` a no-op on Postgres and turns the smokes' exact `DROP TABLE IF EXISTS <t> CASCADE` reset into `TRUNCATE … RESTART IDENTITY CASCADE`, so the same smokes run unchanged.
+- Known findings live in `scripts/schema-drift-baseline.txt` and `scripts/pg-smoke-migrated-baseline.txt`. A finding outside the baseline fails the job; a baseline entry that now passes is reported for removal. The job has no `continue-on-error` — it is red when red; it is only left out of branch protection until blocker #19 is closed, because its baselines are that blocker's work list.
+Consequences: drift becomes a visible, shrinking list (blocker #19) instead of a staging surprise. When both baselines are empty, `schema-migrated` becomes a required check (new ADR).
+
+## ADR-171: Migrations are one explicit release step; the image is probed in CI; Railway health is /ready (decided by Dash per ADR-010, 2026-12-02)
+Status: accepted
+Context: the Rust binary has no migrations. The original sidecar's `start.sh` runs `alembic upgrade head` and the seed on every boot, and Railway offers a pre-deploy command — both would move the production schema implicitly, from whatever image happened to deploy. The Dockerfile was built in CI but never booted.
+Decision:
+- The schema moves only through `scripts/release-migrate.sh`, run deliberately before deploying a build that needs it: requires `CUTOVER_ACK_NEW_PROJECT=yes`, refuses live hosts, proves the checkout is `LOCKED_TREE`, builds a throwaway venv from the locked commit's own pins, checks the single head, upgrades, verifies `alembic_version`. Never seeds, never downgrades.
+- No migration on boot (Rust never had one), no Railway pre-deploy command, and the sidecar's start command is overridden to plain uvicorn (RAILWAY.md §6, blocker #21). The first admin is a separate one-shot `python -m app.seed` (RAILWAY.md §5).
+- The `docker` CI job boots the built image with its own CMD on a non-default `PORT`, requires `/health` 200 with `"status":"ok"`, and asserts `APP_ENV=production STORAGE_PROVIDER=local` exits 1 with the storage message (ADR-162 proven on the real image).
+- Railway's healthcheck is `/ready` (200 only when the DB answers), not `/health`, so a deploy with a broken `DATABASE_URL` never takes traffic.
+Consequences: a schema change is always a visible, attributable act. The release order is migrate → deploy, documented in RAILWAY.md §4/§7.
+
+## ADR-172: Railway settings are documented for the dashboard; railway.toml is not load-bearing (decided by Dash per ADR-010, 2026-12-02)
+Status: accepted
+Context: Railway's docs (https://docs.railway.com/config-as-code, read 2026-12-02) mark Config as Code deprecated: existing `railway.toml`/`railway.json` keep working for services that already use them until the 2027-01-01 hard cutoff, and new services cannot opt in. The Rust service will be new.
+Decision: `RAILWAY.md` (Persian + English) lists every setting as a manual dashboard value (Dockerfile builder, empty custom start command — the image CMD is the start command — empty pre-deploy, healthcheck `/ready` 300 s, restart on failure ×10, 1 replica, no volume, no custom domain without the user). `railway.toml` stays as a commented mirror only. `.env.example` lists every variable the binary reads (grep of `env::var` in `rust/app/src`), plus the ones added on the unmerged `fix/security-hardening` / `fix/data-integrity` branches (`TRUSTED_PROXY_HOPS`, `DB_POOL_MAX`, `DB_POOL_ACQUIRE_TIMEOUT_SECS`, `REALTIME_POLL_OVERLAP_SECS`, `ARGON2_MAX_CONCURRENCY`), with placeholders, never secret-looking values. Moving to Railway IaC (`.railway/railway.ts`) is left to whoever creates the project (blocker #20): no Railway project may be created or modified from this repo.
+Consequences: nothing about the deploy depends on a file Railway will not read.
+
+## ADR-180: Library permanent delete — physical purge only from `archived` (original PR #196) (decided by Dash per ADR-010, 2026-12-02)
+Status: accepted
+Context: original PR #196 added `DELETE /api/v1/admin/library/items/{id}/permanent` (`library/service.py::purge_item`). ADR numbers 169–172 are used by the docs branch `chore/cutover-and-schema`; this branch numbers its records 180–185 so the two never collide.
+Decision: `routes_library::purge_item` (permission `library.manage`): 409 `item_not_archived` (details `workflow_status`) unless the item is `archived`; then delete `library_item_versions` and `fiqh_knowledge_chunks` (by `source_library_item_ref`), null `religious_places.video_360_id`, delete the row (FK `ON DELETE CASCADE` tables are cleared by Postgres in the migrated schema), emit `library.item.purged`, audit `library.item.purge`, and remove the item's storage keys best-effort unless another item or a playlist cover still points at them. The answer is the item as it was.
+Consequences: +1 route (471 → 487 with ADR-182). `TEST_SCHEMA` has no FKs, so in sqlite/PG tests cascade-only rows are not cleared; the migrated schema does it. Test: `wave9_port.rs::library_permanent_delete_409_then_success` + the PG smoke.
+
+## ADR-181: Hifz dispute calibration, settings thresholds and dashboard fields (original PRs #195/#197) (decided by Dash per ADR-010, 2026-12-02)
+Status: accepted
+Context: PR #197 made a dispute recompute personal thresholds (`calibrate_user_thresholds`) and record an (expected phoneme → heard phoneme) pair in `hifz_dispute_feedback` (migration `0bbafe04a61a`); the phoneme mapping exists only in the Python toolchain (ADR-031). PR #195 added `today_counts` and `juz_progress` to the dashboard.
+Decision: after the native auth + ownership checks, the dispute is forwarded to `SIDECAR_URL` when set; a non-5xx answer is relayed unchanged (the sidecar runs the whole Python `dispute_word`). Sidecar unset/unreachable/5xx → native fallback: flag + `calibrate_user_thresholds` ported in SQL (≥100 words, ≥10 per status, ≥50% dispute rate → green 0.65 / amber 0.30, recomputed from scratch, NULL = not calibrated), feedback skipped with a warning — exactly Python's own behaviour when its mapping is unavailable. Settings expose `green_threshold` / `amber_threshold`. Dashboard adds `today_counts` (UTC day, four statuses) and `juz_progress` (30 fixed juz' boundaries, `hifz_logic::JUZ_STARTS`; an ayah is clean when its newest session has no `wrong`/`skipped`). `TEST_SCHEMA` gains the threshold columns, the `ck_hifz_word_score_status` CHECK and `hifz_dispute_feedback`.
+Consequences: feedback pairs are recorded only when the sidecar is up (blocker #2 covers the real-sidecar proof). Tests: dispute with no sidecar, a mock sidecar, and a 5xx mock (fallback), dashboard/settings fields, PG smoke.
+
+## ADR-182: Quran children section ported natively (original PR #205) (decided by Dash per ADR-010, 2026-12-02)
+Status: accepted
+Context: PR #205 (migration `0f64b32a1eae`) added `app/modules/quran/children/` — 4 tables, 8 public/authenticated routes and 7 CRM routes.
+Decision: `routes_children.rs` ports all 15 routes: surah videos (library items linked per surah, the library visibility rules applied), deterministic auto mcq built from the bundled Uthmani text (ayah count, first word with the basmala stripped, surah number) + CRM questions (payload-validated, soft delete), quiz submit with Python's star rules (first completion of each kind only), listen progress, progress list, dashboard (UTC streaks, 3-surah daily goal, week strip, weak surahs, 30 juz' rows), and offline-pack manifests (audio never mirrored). CRM routes need `platform.settings`. The four tables join `TEST_SCHEMA` (119 → 124).
+Consequences: +15 routes. The per-surah offline pack reads live word timing (`fetch_live_timing`) and is tested only on its validation paths. Tests: `wave9_port.rs::children_routes_end_to_end` + PG smoke; cases `rust/app-cases/wave9/port/port-01`–`05`.
+
+## ADR-183: The hifz live stream is relayed to the sidecar WebSocket (original PR #197) (decided by Dash per ADR-010, 2026-12-02)
+Status: accepted
+Context: the stream holds a sherpa-onnx recognizer (Python only, ADR-031); until now the Rust route was a permanent 503.
+Decision: `hifz_stream` opens the same WebSocket on the sidecar first (`SIDECAR_URL` with `http`→`ws`, same path + query so `?ticket=` reaches it; `Authorization`, `Origin`, `User-Agent`, `Accept-Language` forwarded; 10 s connect timeout). Only when that succeeds is the client upgraded; frames are relayed both ways and close codes pass through untouched. Sidecar unset/down, a `wss://` target (tokio-tungstenite is built without TLS — Railway's private network is plain `ws://`), or a non-upgrade GET → HTTP 503 `hifz_live_unavailable`. The binary never reads a frame; auth, origin, limits and protocol stay the sidecar's.
+Consequences: the route count is unchanged (it was already registered); it becomes the ninth sidecar-contract path. Tests: mock WS sidecar relay (text, binary, 4409 close) and the 503 path.
+
+## ADR-184: `?editions=` on the surah bundle; GZip deliberately not added here (original PR #197) (decided by Dash per ADR-010, 2026-12-02)
+Status: accepted
+Context: PR #197 added `?editions=` (comma-separated ids, used by the hifz text preload) and `GZipMiddleware(minimum_size=1000)`.
+Decision: `routes_quran::surah_bundle` keeps only the requested editions per provider group (ids must match `[A-Za-z0-9_.-]+`, else 422 `invalid_edition`; nothing known left → 422 `unknown_edition`); the children section reuses it. No compression layer is added on this branch: `fix/security-hardening` adds gzip in `http_layers.rs`, and two layers would double-compress after both merge (recorded under blocker #17).
+Consequences: until the security branch merges, bodies are served uncompressed.
+
+## ADR-185: Re-lock to original main `6a2edbd` (closes blocker #14 once CI is green) (decided by Dash per ADR-010, 2026-12-02)
+Status: accepted
+Context: the old lock (ADR-148/155: main `9154d17` + PRs #193/#194 merged locally, never pushed, head `f2a3b4c5d6e7`) was behind the live original main, so a restore of the live DB (head `0f64b32a1eae`) was correctly refused by the preflight.
+Decision: the locked base is original main `6a2edbd28dac5236a9666baadd240dd884e3ef9d` (merge PR #205), tree `282020a9bfb6f3bc60aff73b07cfc8c18c773846`, single Alembic head `0f64b32a1eae` (54 revisions, verified 2026-12-02 on a clone), 125 public tables (124 app + `alembic_version`). It is a pushed commit, so the CI `alembic` job checks it out by SHA and the PR #193/#194 merge steps are deleted; `scripts/alembic-check.sh` still proves the tree hash (and reports whether HEAD is `LOCKED_COMMIT`). `scripts/cutover.sh` expects head `0f64b32a1eae` and checks `hifz_dispute_feedback` + `children_progress` among its core tables. Key names and values match `scripts/locked-base.env` on the docs branch, which must be moved to these values when the branches meet. CI's sequential PG loop gains `wave9_port`.
+Consequences: supersedes ADR-155's checkout mechanism. Any later original-repo change needs a new re-lock ADR.
+
+## ADR-186: Integration branch — TEST_SCHEMA aligned with the Alembic schema; production-only SQL failures fixed (decided by Dash per ADR-010, 2026-12-03)
+Status: accepted
+Context: `integration/rust-ready` merges #4 (data integrity), #6 (security hardening), #7 (original-main sync, ADR-180–185) and #5 (cutover/schema, ADR-169–172). The `schema-migrated` job (ADR-170) measured 121 TEST_SCHEMA drift findings and 14 PG smokes that failed only on the real migrated schema at `0f64b32a1eae` — the hand-written test schema was hiding real bugs, the worst being a 500 on every registration.
+Decision: fix the Rust code against the real schema and make the test schema match it, instead of baselining the drift:
+- register no longer writes `notification_preferences.created_at` (the column does not exist);
+- `platform_settings.updated_at` (admin settings PUT, key rotation) and `user_roles.created_at` (role grant) are bound explicitly — NOT NULL with no server default;
+- `donations.amount` and `sync_tombstones.version` are BIGINT: decoded as i64, `SUM(BIGINT)` cast back to BIGINT; `users.date_of_birth` is DATE: decoded as `NaiveDate`, bound as a date;
+- `DynRow::try_get` widens INT2/INT4 → i64 and FLOAT4 → f64 on Postgres (e.g. `users.totp_last_step` is INT4);
+- TEST_SCHEMA: `json` (not `jsonb`) where Alembic made json (104 columns), int8/float8/date types, the real NOT NULL set, no defaults the real schema lacks (42 removed), `permissions`/`notification_preferences.created_at` removed, `user_roles.created_at` added; fixtures follow;
+- dead-letter fixtures set `retry_count` (dead letter = `retry_count >= max` on the real schema);
+- `scripts/schema-diff.py` gains a `default_missing` finding and runs strict; `scripts/pg-smoke-migrated.sh` runs strict (both baselines are empty) and includes `wave9_port`; CI `cargo test --no-fail-fast` so one failing binary no longer hides the rest.
+Consequences: `schema-migrated` fails on any new finding (blocker #22: make it a required check). Blocker #19 closed. PR #8 supersedes #4–#7.
+
+## ADR-187: Sidecar forwarder — connect / time-to-headers / per-chunk idle timeouts and the gateway-error envelope (decided by Dash per ADR-010, 2026-12-03)
+Status: accepted
+Context: ADR-159 bounded each sidecar call with one total timeout on the shared 30 s client. Audit findings B4–B6: a total timeout cuts a long SSE answer that is still producing; a connect to a dead sidecar waited the whole route timeout; an edge/uvicorn HTML 502/503/504 was relayed verbatim, so clients got a non-JSON body instead of the standard error envelope; `Expect: 100-continue` and `Upgrade` were forwarded although the forwarder has already read the body and speaks plain HTTP.
+Decision:
+- a dedicated `AppState.sidecar_client`: connect timeout `SIDECAR_CONNECT_TIMEOUT_SECS` (0 = 5 s), idle-pool 90 s, **no total timeout**, no env proxy (the sidecar is a private-network service);
+- the per-route timeout (ADR-159 table, `SIDECAR_TIMEOUT_SECS` override) now bounds the call **up to the response headers** only;
+- the body is bounded by a per-chunk idle timeout `SIDECAR_STREAM_IDLE_SECS` (0 = 120 s; Python's `ai.stream_timeout_s` is 60 s, plus retrieval headroom). On a stall or upstream error after the headers: an SSE stream ends with `data: {"type":"error","error":"<route code>"}` + `data: [DONE]`; any other body is aborted with a body error (never a silently truncated "complete" body);
+- an upstream 502/503/504 whose `Content-Type` is not JSON becomes the route's standard 503 envelope (`{"error":{"code":"<route code>",...}}`); 4xx and JSON 5xx from the sidecar pass through verbatim;
+- `Expect` joins the stripped hop-by-hop set (with `Upgrade`, `Connection` and anything `Connection` lists).
+Consequences: the sidecar contract (`rust/app-cases/wave9/sidecar-contract.md`) and `.env.example` document both new variables. Tests: `wave9_pr3.rs` — `sidecar_gateway_html_502_504_503_get_the_envelope`, `sidecar_json_errors_and_4xx_pass_through`, `sidecar_long_stream_is_not_cut_by_the_route_timeout`, `sidecar_stalled_sse_ends_with_error_event_and_done`, `sidecar_stalled_non_stream_body_aborts`, `sidecar_connect_timeout_is_short_and_separate`; `security_hardening.rs` — Expect/Upgrade stripped.
+
+## ADR-188: ARQ-compatible job enqueue bridge from Rust, behind `JOB_BRIDGE=arq` (decided by Dash per ADR-010, 2026-12-03)
+Status: accepted
+Context: the background workers stay Python (`python -m app.worker <queue>`, arq 0.28.0 pinned in the original `apps/api/requirements.txt` at `LOCKED_COMMIT`). Until now every Rust trigger answered the honest `enqueued: false` (ADR-022/045) — correct, but it means nothing ever ran in a Rust-fronted deployment.
+Decision: `rust/app/src/jobs.rs` writes jobs exactly as `ArqRedis.enqueue_job` (arq 0.28.0 `connections.py`/`jobs.py`, read from the released wheel): `MULTI; PSETEX arq:job:<uuid4 hex> 86400000 <pickle>; ZADD <queue> <enqueue_ms> <id>; EXEC`, where the pickle (protocol 2, written by a minimal encoder) loads to `{'t': None, 'f': <fn>, 'a': (<args>,), 'k': {<kwargs>}, 'et': <enqueue_ms>}`. arq's `WATCH`/exists guard is omitted because Rust never passes a caller-chosen `_job_id`. Queue names are the bare `QUEUES` keys (`critical`, `ai`, `media`, `telegram`, `notifications`, `analytics`). Wired triggers (function names/args from the original repo):
+
+| Trigger | Queue | Job |
+|---|---|---|
+| `POST /api/v1/admin/fatwa/ingest` | ai | `ingest_knowledge_run(run_id)` |
+| `POST /api/v1/admin/content/ai-sources/.../reindex` (content ingest) | ai | `ingest_knowledge_run(run_id)` |
+| library upload / update with new content (auto-pipeline on) | media | `transcribe_media(item_id)` (audio/video/video_360) or `ocr_pdf(item_id)` (pdf) |
+| `POST /api/v1/admin/library/items/{id}/reprocess` | media | `transcribe_media` / `ocr_pdf` (item_id) |
+| `POST /api/v1/admin/videos/{id}/subtitles/generate` | media | `generate_subtitles(item_id)` |
+| Telegram publish + retry | telegram | `telegram_publish_message(published_id=…)` |
+| `POST /api/v1/telegram/import` | telegram | `telegram_import_channel(channel=…, limit=…, actor_id=…)` |
+
+The bridge is **off by default** (`JOB_BRIDGE` unset): every trigger keeps `enqueued: false`, so the existing tests and a deployment without workers behave as before. With it on, a Redis error (3 s bound) is still `enqueued: false`, never a 5xx — Python's `except Exception: enqueued = False`. For ingestion runs, `stats.enqueued` is rewritten only while the run is still `queued`, so a worker that already picked it up is never overwritten.
+Consequences: the payload is pinned by unit tests (byte vectors verified with CPython `pickle.loads`, plus a live `pickle.loads` round-trip when python3 is present) and by `wave9_pr2_arq_bridge_enqueue` against real Redis (key, 1-day PTTL, ZSCORE). The real worker pick-up is proven by the `e2e-stack` CI job (ADR-189). Known original-repo gap: `app/worker.py` at `LOCKED_COMMIT` does not import `app.modules.fatwa.ingestion`, so the `ai` worker registers no functions (see ADR-189).
+
+## ADR-189: One compose stack + an `e2e-stack` CI job prove the Rust API, the Python sidecar and the ARQ workers together (decided by Dash per ADR-010, 2026-12-03)
+Status: accepted
+Context: every earlier job proved one side alone (Rust tests on TEST_SCHEMA or the migrated schema, Alembic on the original, mock sidecars). Nothing had run the Rust binary in front of the real Python sidecar and workers on one database.
+Decision: `docker-compose.yml` at the repo root (dummy env in `.env.compose.example`, optional real overrides in git-ignored `.env.compose`):
+- `postgres` (`pgvector/pgvector:pg17`), `redis` (`redis:7-alpine`), `storage-init` (chowns the shared local-storage volume to uid 10001, the user of both images);
+- `migrate` one-off: the original `apps/api` image built from `ORIGINAL_DIR` (default `./original`, checked out at `LOCKED_COMMIT`), `alembic upgrade head && python -m app.seed` — the only thing that migrates (ADR-171);
+- `sidecar`: the same image, `uvicorn app.main:app` directly (never `start.sh`), internal only;
+- workers `ai`, `media`, `telegram`, `notifications`, `analytics` (`python -m app.worker <queue>`); `critical` has no function or cron at `LOCKED_COMMIT` and arq refuses to start an empty worker, so it is not run; `MEDIA_WORKER=off` everywhere (the embedded media loop lives in `start.sh`, which never runs here);
+- `api`: the repo Dockerfile, the only published port (`API_PORT`, default 8080), `SIDECAR_URL=http://sidecar:8000`, `JOB_BRIDGE=arq`.
+Python services get `DATABASE_URL=postgresql+asyncpg://…`, the Rust API `postgres://…` (same database). `JWT_SECRET`, `ENCRYPTION_KEY(_VERSION/S)` and `STORAGE_SIGNING_SECRET(_PREVIOUS)` come from the one env file for both.
+Original-repo gap found and worked around on the deployment side: `app/worker.py` at `LOCKED_COMMIT` does not import `app.modules.fatwa.ingestion`, so `python -m app.worker ai` registers no function and arq exits at startup — fatwa/content ingestion would never run even in the original deployment. `worker-ai` runs `python -c "import app.modules.fatwa.ingestion; from app.worker import main; main(['ai'])"` (the unmodified entrypoint, after the import that registers `ingest_knowledge_run`). The real fix (one import line in `app/worker.py`) belongs to the original repo; the e2e smoke prints each queue's registry so the gap stays visible.
+CI job `e2e-stack` checks out the original at `LOCKED_COMMIT`, `docker compose build && up -d`, and runs `scripts/e2e-smoke.sh` through the Rust API only: `/ready`; register → login → refresh → `/users/me`; Quran ayah, library list, hifz dashboard; `POST /api/v1/fatwa/ask` forwarded to the sidecar (must answer < 500 with no LLM configured); seeded super_admin login with TOTP enrolment → `/admin/users`; fatwa ingest → `stats.enqueued == true` → the run reaches `done`/`failed` on `worker-ai`; a PDF upload → `ocr_pdf` on `worker-media` reaches a terminal `ocr_status`; reprocess. Compose logs are dumped and uploaded on failure.
+Consequences: known limitation — the Python sidecar's lifespan starts its own domain-event dispatcher beside the Rust one, so in this stack both poll `domain_events`; a single-dispatcher rule for staging is recorded in blocker #23.

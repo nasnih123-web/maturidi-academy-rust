@@ -199,6 +199,175 @@ fn cutover_guard_refuses_live_domain_even_with_ack() {
     );
 }
 
+// ===================== ADR-169: storage / mail / Alembic head =====================
+
+/// A production env that the binary itself would boot with: S3 storage
+/// passing `storage::validate_storage_config`, real mail/SMS keys, and
+/// strong secrets. Only fake values — nothing here is contacted, because
+/// the tests run the script with `--env-only`.
+fn production_env() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("CUTOVER_ACK_NEW_PROJECT", "yes"),
+        ("APP_ENV", "production"),
+        (
+            "APP_BASE_URL",
+            "https://maturidi-rust-staging.up.railway.app",
+        ),
+        (
+            "DATABASE_URL",
+            "postgres://u:p@db.railway.internal:5432/app",
+        ),
+        (
+            "REDIS_URL",
+            "redis://default:p@redis.railway.internal:6379/0",
+        ),
+        ("SIDECAR_URL", "http://sidecar.railway.internal:8000"),
+        ("JWT_SECRET", "jwt-secret-0123456789abcdef0123456789abcdef"),
+        (
+            "ENCRYPTION_KEY",
+            "enc-key-0123456789abcdef0123456789abcdef00",
+        ),
+        (
+            "STORAGE_SIGNING_SECRET",
+            "signing-0123456789abcdef0123456789abcdef00",
+        ),
+        ("STORAGE_PROVIDER", "s3"),
+        ("S3_ENDPOINT", "https://acct.r2.cloudflarestorage.com"),
+        (
+            "S3_ENDPOINT_PUBLIC",
+            "https://acct.r2.cloudflarestorage.com",
+        ),
+        ("S3_ACCESS_KEY", "access-key-0123456789"),
+        ("S3_SECRET_KEY", "secret-key-0123456789abcdef0123456789abcd"),
+        ("S3_BUCKET", "maturidi-media-staging"),
+        ("S3_REGION", "auto"),
+        ("RESEND_API_KEY", "re_fake_key_for_tests"),
+        ("SMTP_FROM", "noreply@matoridi.ir"),
+        ("SMS_API_KEY", "fake-kavenegar-key"),
+        ("TURNSTILE_SECRET_KEY", "fake-turnstile-secret"),
+        ("CORS_ALLOW_ORIGINS", "https://web.example.org"),
+    ]
+}
+
+fn with_override(
+    base: Vec<(&'static str, &'static str)>,
+    key: &'static str,
+    value: &'static str,
+) -> Vec<(&'static str, &'static str)> {
+    let mut env: Vec<_> = base.into_iter().filter(|(k, _)| *k != key).collect();
+    env.push((key, value));
+    env
+}
+
+#[test]
+fn cutover_env_only_accepts_s3_production_config() {
+    // Blocker #15: before ADR-169 no production config could pass —
+    // the script failed anything but `local`, and the binary exits on
+    // `local` in production. A config the binary boots with must now
+    // come out GO (exit 0) on the env preflight.
+    let (code, out) = run_script(&[], &["--env-only"], &production_env());
+    assert_eq!(code, 0, "expected ENV OK (exit 0): {out}");
+    assert!(out.contains("[OK]   STORAGE_PROVIDER=s3"), "{out}");
+    assert!(out.contains("[OK]   RESEND_API_KEY is set"), "{out}");
+    assert!(!out.contains("[FAIL]"), "{out}");
+    // The superseded ADR-015 claims are gone from the output.
+    for banned in [
+        "stub",
+        "NOT read it (see README §5). Do not assume",
+        "Volume attached",
+    ] {
+        assert!(!out.contains(banned), "output still says {banned}:\n{out}");
+    }
+}
+
+#[test]
+fn cutover_env_only_refuses_local_storage_in_production() {
+    let env = with_override(production_env(), "STORAGE_PROVIDER", "local");
+    let (code, out) = run_script(&[], &["--env-only"], &env);
+    assert_eq!(code, 1, "expected NO-GO for local storage: {out}");
+    assert!(out.contains("[FAIL] STORAGE_PROVIDER is 'local'"), "{out}");
+}
+
+#[test]
+fn cutover_env_only_mirrors_storage_boot_validation() {
+    // Each rule of storage.rs validate_storage_config is a hard failure.
+    for (key, value, needle) in [
+        (
+            "S3_ENDPOINT",
+            "http://minio:9000",
+            "[FAIL] S3_ENDPOINT uses an internal host",
+        ),
+        (
+            "S3_ENDPOINT_PUBLIC",
+            "",
+            "[FAIL] S3_ENDPOINT_PUBLIC is empty",
+        ),
+        ("S3_ACCESS_KEY", "minioadmin", "[FAIL] S3_ACCESS_KEY"),
+        ("S3_SECRET_KEY", "too-short", "[FAIL] S3_SECRET_KEY"),
+        ("S3_BUCKET", "Bad_Bucket", "[FAIL] S3_BUCKET"),
+    ] {
+        let env = with_override(production_env(), key, value);
+        let (code, out) = run_script(&[], &["--env-only"], &env);
+        assert_eq!(code, 1, "{key}={value}: expected NO-GO: {out}");
+        assert!(
+            out.contains(needle),
+            "{key}={value}: missing {needle}:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn cutover_env_only_unset_mail_is_degraded_not_stub() {
+    let env: Vec<_> = production_env()
+        .into_iter()
+        .filter(|(k, _)| *k != "RESEND_API_KEY" && *k != "SMS_API_KEY")
+        .collect();
+    let (code, out) = run_script(&[], &["--env-only"], &env);
+    assert_eq!(code, 2, "expected DEGRADED (exit 2): {out}");
+    assert!(out.contains("Email transport unset"), "{out}");
+    assert!(out.contains("SMS transport unset"), "{out}");
+}
+
+fn locked_base_head() -> String {
+    let path = format!(
+        "{}/../../scripts/locked-base.env",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&path).expect("read scripts/locked-base.env");
+    text.lines()
+        .find_map(|l| l.strip_prefix("ALEMBIC_HEAD="))
+        .map(|v| v.trim().to_string())
+        .expect("ALEMBIC_HEAD line in scripts/locked-base.env")
+}
+
+#[test]
+fn cutover_reads_alembic_head_from_locked_base_file() {
+    // The expected head has ONE source (ADR-169): the dry-run plan names
+    // whatever scripts/locked-base.env says, and follows a copy with a
+    // different head when pointed at it.
+    let head = locked_base_head();
+    assert_eq!(head.len(), 12, "ALEMBIC_HEAD must be a 12-char revision");
+    let (code, out) = run_script(&[], &["--dry-run"], &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains(&format!("version_num = {head}")),
+        "dry-run does not use the locked-base head {head}:\n{out}"
+    );
+    let dir = std::env::temp_dir().join(format!("wave9-pr1-locked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("locked-base.env");
+    std::fs::write(&file, "ALEMBIC_HEAD=0123456789ab\n").unwrap();
+    let file_str = file.to_string_lossy().to_string();
+    let (code, out) = run_script(
+        &[],
+        &["--dry-run"],
+        &[("LOCKED_BASE_FILE", file_str.as_str())],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("version_num = 0123456789ab"), "{out}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // ============================ Step 7 endpoints ============================
 
 #[tokio::test]
@@ -254,7 +423,7 @@ async fn preflight_metrics_and_openapi() {
         .values()
         .map(|v| v.as_object().map(|o| o.len()).unwrap_or(0))
         .sum();
-    assert_eq!(combos, 471, "openapi route+method combos");
+    assert_eq!(combos, 487, "openapi route+method combos");
     assert!(paths["/api/v1/fatwa/ask"].is_object());
     assert!(paths["/ws/events"].is_object());
 }
@@ -355,7 +524,7 @@ async fn wave9_pr1_pg_smoke() {
         .values()
         .map(|v| v.as_object().map(|o| o.len()).unwrap_or(0))
         .sum();
-    assert_eq!(combos, 471, "openapi route+method combos on Postgres");
+    assert_eq!(combos, 487, "openapi route+method combos on Postgres");
     let (status, body) = env
         .call(req(Method::GET, "/__cutover_unknown_path__", None))
         .await;

@@ -10,7 +10,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    db::{utc_now, Db},
+    db::{utc_now, Arg, Db, Tx},
     errors::ApiError,
 };
 
@@ -41,9 +41,41 @@ pub fn scrub(value: &Value) -> Value {
     }
 }
 
-/// `log_audit(...)` — inserts one `audit_logs` row (no commit; the
-/// caller owns the transaction, but our handlers auto-commit per
-/// statement, so this is effectively immediate).
+const AUDIT_INSERT_SQL: &str =
+    "INSERT INTO audit_logs (id, actor_id, actor_type, action, entity_type, entity_id, \
+     old_values, new_values, ip, user_agent, request_id, created_at) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+#[allow(clippy::too_many_arguments)]
+fn audit_args(
+    actor_id: Option<Uuid>,
+    actor_type: &str,
+    action: &str,
+    entity_type: &str,
+    entity_id: Option<&str>,
+    old_values: Option<Value>,
+    new_values: Option<Value>,
+    ip: Option<&str>,
+    user_agent: Option<&str>,
+) -> Vec<Arg> {
+    vec![
+        (Uuid::new_v4()).into_arg(),
+        (actor_id).into_arg(),
+        (actor_type).into_arg(),
+        (action).into_arg(),
+        (entity_type).into_arg(),
+        (entity_id).into_arg(),
+        (old_values.map(|v| scrub(&v))).into_arg(),
+        (new_values.map(|v| scrub(&v))).into_arg(),
+        (ip).into_arg(),
+        (user_agent).into_arg(),
+        (Uuid::new_v4().to_string()).into_arg(),
+        (utc_now()).into_arg(),
+    ]
+}
+
+/// `log_audit(...)` — inserts one `audit_logs` row (autocommit; use
+/// [`log_audit_tx`] to make it part of a multi-statement write).
 #[allow(clippy::too_many_arguments)]
 pub async fn log_audit(
     db: &Db,
@@ -57,26 +89,48 @@ pub async fn log_audit(
     ip: Option<&str>,
     user_agent: Option<&str>,
 ) -> Result<(), ApiError> {
-    db.execute(
-        "INSERT INTO audit_logs (id, actor_id, actor_type, action, entity_type, entity_id, \
-         old_values, new_values, ip, user_agent, request_id, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        &[
-            (Uuid::new_v4()).into_arg(),
-            (actor_id).into_arg(),
-            (actor_type).into_arg(),
-            (action).into_arg(),
-            (entity_type).into_arg(),
-            (entity_id).into_arg(),
-            (old_values.map(|v| scrub(&v))).into_arg(),
-            (new_values.map(|v| scrub(&v))).into_arg(),
-            (ip).into_arg(),
-            (user_agent).into_arg(),
-            (Uuid::new_v4().to_string()).into_arg(),
-            (utc_now()).into_arg(),
-        ],
-    )
-    .await?;
+    let args = audit_args(
+        actor_id,
+        actor_type,
+        action,
+        entity_type,
+        entity_id,
+        old_values,
+        new_values,
+        ip,
+        user_agent,
+    );
+    db.execute(AUDIT_INSERT_SQL, &args).await?;
+    Ok(())
+}
+
+/// `log_audit(...)` inside an open transaction: the audit row commits
+/// or rolls back together with the write it records.
+#[allow(clippy::too_many_arguments)]
+pub async fn log_audit_tx(
+    tx: &mut Tx,
+    actor_id: Option<Uuid>,
+    actor_type: &str,
+    action: &str,
+    entity_type: &str,
+    entity_id: Option<&str>,
+    old_values: Option<Value>,
+    new_values: Option<Value>,
+    ip: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<(), ApiError> {
+    let args = audit_args(
+        actor_id,
+        actor_type,
+        action,
+        entity_type,
+        entity_id,
+        old_values,
+        new_values,
+        ip,
+        user_agent,
+    );
+    tx.execute(AUDIT_INSERT_SQL, &args).await?;
     Ok(())
 }
 

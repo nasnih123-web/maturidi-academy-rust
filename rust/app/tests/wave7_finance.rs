@@ -206,8 +206,8 @@ async fn grant(env: &Env, user_id: &str, keys: &[&str]) {
         if existing.is_none() {
             env.db
                 .execute(
-                    "INSERT INTO permissions (id, key, created_at) VALUES (?, ?, ?)",
-                    &[perm_id.into_arg(), (*key).into_arg(), now.into_arg()],
+                    "INSERT INTO permissions (id, key) VALUES (?, ?)",
+                    &[perm_id.into_arg(), (*key).into_arg()],
                 )
                 .await
                 .unwrap();
@@ -222,8 +222,12 @@ async fn grant(env: &Env, user_id: &str, keys: &[&str]) {
     }
     env.db
         .execute(
-            "INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)",
-            &[as_uuid(user_id).into_arg(), role_id.into_arg()],
+            "INSERT INTO user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
+            &[
+                as_uuid(user_id).into_arg(),
+                role_id.into_arg(),
+                chrono::Utc::now().into_arg(),
+            ],
         )
         .await
         .unwrap();
@@ -241,7 +245,7 @@ async fn admin_user(env: &Env, email: &str) -> (String, String) {
 async fn seed_setting(env: &Env, key: &str, plaintext: &str) {
     env.db
         .execute(
-            "INSERT INTO platform_settings (key, value, encryption_key_version) VALUES (?, ?, 1) \
+            "INSERT INTO platform_settings (key, value, encryption_key_version, updated_at) VALUES (?, ?, 1, CURRENT_TIMESTAMP) \
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             &[
                 (key).into_arg(),
@@ -1812,4 +1816,240 @@ async fn wave7_finance_pg_smoke_test() {
         return;
     }
     wave7_finance_pg_smoke().await;
+}
+
+// ======================= concurrency (data integrity) ======================
+//
+// rust-code audit H-3/H-4 and M-10: these run on a multi-connection
+// pool (file-backed sqlite in WAL mode, and real Postgres in the
+// sequential PG step) on a multi-threaded runtime, so concurrent
+// finalisation really races instead of being serialised by a
+// one-connection pool.
+
+/// Seed one pending manual (card) intent + proof for `campaign_id`.
+async fn seed_manual_proof(env: &Env, campaign_id: Uuid, amount: i64, proof_text: &str) -> Uuid {
+    let intent_id = Uuid::new_v4();
+    let proof_id = Uuid::new_v4();
+    let now = Utc::now();
+    env.db
+        .execute(
+            "INSERT INTO payment_intents (id, idempotency_key, amount, currency, campaign_id, donor_id, donor_name, status, gateway, authority, created_at, updated_at) VALUES (?, ?, ?, 'IRR', ?, NULL, NULL, 'pending', 'card', NULL, ?, NULL)",
+            &[
+                (intent_id).into_arg(),
+                (format!("manual:{}", Uuid::new_v4().simple())).into_arg(),
+                (amount).into_arg(),
+                (campaign_id).into_arg(),
+                (now).into_arg(),
+            ],
+        )
+        .await
+        .unwrap();
+    env.db
+        .execute(
+            "INSERT INTO manual_donation_proofs (id, payment_intent_id, method, proof_text, proof_image_key, proof_image_mime, wallet_label, amount_irr, fx_rate_irr, fx_source, review_status, reviewed_by, reviewed_at, review_note, created_at, updated_at) VALUES (?, ?, 'card', ?, NULL, NULL, NULL, NULL, NULL, NULL, 'pending', NULL, NULL, NULL, ?, NULL)",
+            &[
+                (proof_id).into_arg(),
+                (intent_id).into_arg(),
+                (proof_text).into_arg(),
+                (now).into_arg(),
+            ],
+        )
+        .await
+        .unwrap();
+    proof_id
+}
+
+async fn count(env: &Env, sql: &str, args: &[maturidi_api_rs::Arg]) -> i64 {
+    let row = env.db.fetch_one(sql, args).await.unwrap();
+    row.try_get::<i64, _>("n").unwrap()
+}
+
+async fn raised(env: &Env, campaign_id: Uuid) -> i64 {
+    let row = env
+        .db
+        .fetch_one(
+            "SELECT raised_amount FROM donation_campaigns WHERE id = ?",
+            &[(campaign_id).into_arg()],
+        )
+        .await
+        .unwrap();
+    row.try_get::<i64, _>("raised_amount").unwrap()
+}
+
+async fn approve_concurrently(
+    env: &Env,
+    token: &str,
+    proof_ids: &[Uuid],
+) -> Vec<(StatusCode, Value)> {
+    let mut handles = Vec::new();
+    for proof_id in proof_ids {
+        let router = env.router();
+        let request = authed(
+            req(
+                Method::POST,
+                &format!("/api/v1/admin/finance/manual-donations/{proof_id}/approve"),
+                None,
+            ),
+            token,
+        );
+        handles.push(tokio::spawn(async move {
+            let res = router.oneshot(request).await.expect("oneshot");
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .expect("read body");
+            let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, value)
+        }));
+    }
+    let mut out = Vec::new();
+    for h in handles {
+        out.push(h.await.expect("join"));
+    }
+    out
+}
+
+/// Many donations to one campaign finalise at once: every credit lands
+/// (atomic `raised_amount + ?`), one donation + one ledger row each.
+/// Then the same proof is approved concurrently: exactly one booking.
+async fn donation_concurrency_scenario(env: &Env, label: &str) {
+    let (_uid, token) = admin_user(env, &format!("conc-admin-{label}@example.com")).await;
+    let campaign_id = seed_campaign(env, "کمپین همزمان", "active").await;
+
+    const N: i64 = 16;
+    let mut proofs = Vec::new();
+    for i in 0..N {
+        proofs.push(
+            seed_manual_proof(env, campaign_id, 1_000 + i, &format!("CONC-{label}-{i}")).await,
+        );
+    }
+    let results = approve_concurrently(env, &token, &proofs).await;
+    for (status, body) in &results {
+        assert_eq!(*status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], json!("approved"));
+    }
+    let expected: i64 = (0..N).map(|i| 1_000 + i).sum();
+    assert_eq!(
+        raised(env, campaign_id).await,
+        expected,
+        "lost campaign credit"
+    );
+    let donations = count(
+        env,
+        "SELECT COUNT(*) AS n FROM donations WHERE campaign_id = ?",
+        &[(campaign_id).into_arg()],
+    )
+    .await;
+    assert_eq!(donations, N);
+    let ledger = count(
+        env,
+        "SELECT COUNT(*) AS n FROM ledger_entries WHERE entry_type = 'donation_in' AND donation_id IN (SELECT id FROM donations WHERE campaign_id = ?)",
+        &[(campaign_id).into_arg()],
+    )
+    .await;
+    assert_eq!(ledger, N);
+
+    // One proof, eight concurrent approvals: one wins, the rest 409.
+    let proof = seed_manual_proof(env, campaign_id, 7_777, &format!("CONC-{label}-dup")).await;
+    let results = approve_concurrently(env, &token, &[proof; 8]).await;
+    let ok = results.iter().filter(|(s, _)| *s == StatusCode::OK).count();
+    assert_eq!(ok, 1, "{results:?}");
+    for (status, body) in &results {
+        if *status != StatusCode::OK {
+            assert_eq!(*status, StatusCode::CONFLICT, "{body}");
+        }
+    }
+    assert_eq!(
+        raised(env, campaign_id).await,
+        expected + 7_777,
+        "double credit"
+    );
+    let row = env
+        .db
+        .fetch_one(
+            "SELECT payment_intent_id FROM manual_donation_proofs WHERE id = ?",
+            &[(proof).into_arg()],
+        )
+        .await
+        .unwrap();
+    let intent_id: Uuid = row.try_get("payment_intent_id").unwrap();
+    let booked = count(
+        env,
+        "SELECT COUNT(*) AS n FROM donations WHERE payment_intent_id = ?",
+        &[(intent_id).into_arg()],
+    )
+    .await;
+    assert_eq!(booked, 1, "double finalisation");
+    let row = env
+        .db
+        .fetch_one(
+            "SELECT id FROM donations WHERE payment_intent_id = ?",
+            &[(intent_id).into_arg()],
+        )
+        .await
+        .unwrap();
+    let donation_id: Uuid = row.try_get("id").unwrap();
+    let events = count(
+        env,
+        "SELECT COUNT(*) AS n FROM domain_events WHERE event_type = 'donation.completed' AND aggregate_id = ?",
+        &[(donation_id.to_string()).into_arg()],
+    )
+    .await;
+    assert_eq!(events, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn donations_concurrent_finalize_sqlite_pool() {
+    let path = std::env::temp_dir().join(format!(
+        "wave7-finance-conc-{}-{}.db",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    let db = Db::sqlite_file(&path, 8).await.expect("sqlite file pool");
+    init_test_schema(&db).await.expect("test schema");
+    let state = AppState::with_db(test_config(), Some(db.clone()));
+    let env = Env { state, db };
+    donation_concurrency_scenario(&env, "lite").await;
+    drop(env);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave7_finance_pg_smoke_concurrency() {
+    let Some(url) = std::env::var("WAVE2_PG_URL").ok().filter(|u| !u.is_empty()) else {
+        eprintln!("wave7_finance_pg_smoke_concurrency: WAVE2_PG_URL unset, skipping");
+        return;
+    };
+    let db = Db::connect(&url).await.expect("postgres connect");
+    let mut tables = Vec::new();
+    for part in TEST_SCHEMA.split("CREATE TABLE") {
+        let name: String = part
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() {
+            tables.push(name);
+        }
+    }
+    for table in tables {
+        db.execute(&format!("DROP TABLE IF EXISTS {table} CASCADE"), &[])
+            .await
+            .unwrap();
+    }
+    init_test_schema(&db).await.expect("test schema");
+    let state = AppState::with_db(test_config(), Some(db.clone()));
+    let env = Env { state, db };
+    donation_concurrency_scenario(&env, "pg").await;
+}
+
+#[test]
+fn pool_size_parsing() {
+    use maturidi_api_rs::{parse_pool_max, DEFAULT_POOL_MAX};
+    assert_eq!(parse_pool_max(None), DEFAULT_POOL_MAX);
+    assert_eq!(parse_pool_max(Some("")), DEFAULT_POOL_MAX);
+    assert_eq!(parse_pool_max(Some("0")), DEFAULT_POOL_MAX);
+    assert_eq!(parse_pool_max(Some("abc")), DEFAULT_POOL_MAX);
+    assert_eq!(parse_pool_max(Some(" 32 ")), 32);
+    assert_eq!(parse_pool_max(Some("100000")), 500);
 }

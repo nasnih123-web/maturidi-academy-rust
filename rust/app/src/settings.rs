@@ -107,8 +107,12 @@ pub async fn stage_setting(
 ) -> Result<(), ApiError> {
     let envelope = encrypt_value(config, plaintext);
     // Postgres upsert; sqlite uses the same `ON CONFLICT` syntax.
-    db.execute("INSERT INTO platform_settings (key, value, encryption_key_version) VALUES (?, ?, ?) \
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, encryption_key_version = excluded.encryption_key_version", &[(key).into_arg(), (envelope).into_arg(), (config.encryption_key_version).into_arg()])
+    // `updated_at` is NOT NULL with no server default in the Alembic
+    // schema (Python sets it via `default=`/`onupdate=`), so it is bound
+    // on both paths — without it every admin settings PUT 500'd on the
+    // real database (ADR-186).
+    db.execute("INSERT INTO platform_settings (key, value, encryption_key_version, updated_at) VALUES (?, ?, ?, ?) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, encryption_key_version = excluded.encryption_key_version, updated_at = excluded.updated_at", &[(key).into_arg(), (envelope).into_arg(), (config.encryption_key_version).into_arg(), (crate::db::utc_now()).into_arg()])
     .await?;
     Ok(())
 }

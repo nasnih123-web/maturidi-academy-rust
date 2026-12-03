@@ -16,12 +16,13 @@
 #     see scripts/cutover-README.md for the exact runbook.
 #   - It does NOT apply the schema. The Rust binary has NO migrations
 #     (no sqlx migrate, no alembic in this repo). The production schema
-#     comes from the ORIGINAL repo's alembic history
-#     (apps/api/alembic, head f2a3b4c5d6e7, 50 revisions, verified
-#     2026-11-22 on the rust-base checkout) run against the NEW
-#     database, or from a restore of a backup of the live database.
-#     This script only CHECKS that the schema is there and fails
-#     loudly if it is not.
+#     comes from the ORIGINAL repo's alembic history at the locked
+#     commit (apps/api/alembic; the expected head is ALEMBIC_HEAD in
+#     scripts/locked-base.env — never hardcoded here, ADR-169), applied
+#     to the NEW database as one explicit release step
+#     (scripts/release-migrate.sh, ADR-171), or from a restore of a
+#     backup of the live database. This script only CHECKS that the
+#     schema is there and fails loudly if it is not.
 #   - It does NOT touch the live project. Step 0 refuses to run when
 #     any live-project marker is present (live domains in APP_BASE_URL /
 #     SIDECAR_URL / DATABASE_URL, or a matching RAILWAY_PROJECT_ID).
@@ -30,11 +31,14 @@
 #     Railway project.
 #
 # Usage:
-#   scripts/cutover.sh [--dry-run] [--env-file FILE]
+#   scripts/cutover.sh [--dry-run] [--env-only] [--env-file FILE]
 #   scripts/cutover.sh --help
 #
 #   --dry-run    Print what would be checked, contact nothing
 #                (no DB, no Redis, no HTTP, no local file reads).
+#   --env-only   Run only Step 0 (guard) + Step 1 (env preflight): no
+#                DB, Redis or HTTP is contacted. Use it to validate an
+#                env file before the services exist. Exit codes as below.
 #   --env-file   Load env vars from FILE first (shell `VAR=value`
 #                lines). The file is never printed. Prefer this over
 #                exporting secrets in your shell history.
@@ -72,8 +76,12 @@
 #     (AlQuran Cloud base URL), rust/app/src/routes_calculators.rs +
 #     routes_widgets.rs (NISAB_PRICE_URL).
 #   - ADRs: rust/DECISIONS.md — ADR-004 (new Railway only), ADR-013
-#     (old proxy 502 — historical; the proxy is gone since ADR-133),
-#     ADR-015 (local storage only), ADR-019 (hash embeddings),
+#     (old proxy — historical; the proxy is gone since ADR-133),
+#     ADR-019 (hash embeddings), ADR-158 (real mail/SMS: Resend /
+#     SMTP / Kavenegar — supersedes the ADR-015 stub), ADR-162 (S3
+#     required in production; the binary exits on local storage —
+#     supersedes ADR-015's local-only storage), ADR-169 (this
+#     script's storage/mail/head reconciliation),
 #     ADR-026/031/046/076 (superseded by ADR-134: sidecar contract),
 #     ADR-045 (subtitles sidecar), ADR-051 (scanner), ADR-053
 #     (library media sidecar), ADR-061 (certificate PDF sidecar),
@@ -87,18 +95,29 @@
 #     routes_quran}.rs `include_str!("../data/quran/...")` — the files
 #     are compiled INTO the binary, so this step validates the source
 #     tree the binary was built from.
-#   - Schema: original repo apps/api/alembic (50 revisions, one
-#     linear chain, head f2a3b4c5d6e7 — re-verified 2026-11-22 on the
-#     locked rust-base checkout, ADR-148); extensions `vector` +
-#     `pg_trgm` from alembic/versions/e2b3c4d5f6a7_audit_b03_pgvector.py.
+#   - Schema: original repo apps/api/alembic at LOCKED_COMMIT (one
+#     linear chain; head = ALEMBIC_HEAD in scripts/locked-base.env);
+#     extensions `vector` + `pg_trgm` from
+#     alembic/versions/e2b3c4d5f6a7_audit_b03_pgvector.py.
+#   - Storage boot validation mirrored in Step 1:
+#     rust/app/src/storage.rs validate_storage_config (main.rs exits 1
+#     on any problem when APP_ENV=production).
 #
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DATA_DIR="${BUNDLED_DATA_DIR:-$REPO_ROOT/rust/app/data/quran}"
+# Single source of truth for the locked base / expected Alembic head
+# (ADR-169). LOCKED_BASE_FILE exists only so tests can point at a copy.
+LOCKED_BASE_FILE="${LOCKED_BASE_FILE:-$SCRIPT_DIR/locked-base.env}"
+EXPECTED_ALEMBIC_HEAD=""
+if [ -f "$LOCKED_BASE_FILE" ]; then
+    EXPECTED_ALEMBIC_HEAD="$(sed -n 's/^ALEMBIC_HEAD=\([0-9a-f]\{12\}\)[[:space:]]*$/\1/p' "$LOCKED_BASE_FILE" | head -n 1)"
+fi
 
 DRY_RUN=0
+ENV_ONLY=0
 ENV_FILE=""
 
 # ---------------------------------------------------------------- helpers
@@ -146,9 +165,150 @@ usage() {
     sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//'
 }
 
+# Host part of an endpoint URL (scheme, path and port stripped), like
+# storage.rs endpoint_host.
+endpoint_host() {
+    local rest="${1#*://}"
+    rest="${rest%%/*}"
+    printf '%s' "${rest%%:*}"
+}
+
+# Same rules as storage.rs is_internal_host: localhost, loopback,
+# RFC-1918 ranges, Docker's host alias, and single-label hosts are not
+# reachable from a browser or another Railway service.
+is_internal_host() {
+    local h
+    h="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "$h" in
+        localhost|host.docker.internal|::1|"[::1]") return 0 ;;
+        127.*|10.*|192.168.*|172.16.*|172.17.*|172.18.*|172.19.*|172.2*|172.30.*|172.31.*) return 0 ;;
+    esac
+    case "$h" in
+        *.*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# Same rules as storage.rs is_weak_secret: empty, shorter than $2, or
+# containing a known placeholder. Never prints the value.
+is_weak_s3_secret() { # $1=value $2=min_len
+    local v lower
+    v="$(printf '%s' "${1:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    [ -n "$v" ] || return 0
+    [ "${#v}" -ge "$2" ] || return 0
+    lower="$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]')"
+    case "$lower" in
+        *minioadmin*|*change_me*|*changeme*|*placeholder*) return 0 ;;
+    esac
+    return 1
+}
+
+# Same rules as storage.rs is_valid_bucket.
+is_valid_bucket() {
+    local b="${1:-}"
+    if [ "${#b}" -lt 3 ] || [ "${#b}" -gt 63 ]; then return 1; fi
+    case "$b" in
+        *[!a-z0-9.-]*) return 1 ;;
+        .*|-*|*.|*-) return 1 ;;
+        *..*) return 1 ;;
+    esac
+    return 0
+}
+
+# Step 1 storage rules (ADR-162). Defaults are the binary's own defaults
+# (lib.rs Config::from_env), so an unset variable is judged exactly as
+# the binary would judge it.
+check_storage() {
+    local provider="${STORAGE_PROVIDER:-local}"
+    local endpoint="${S3_ENDPOINT:-http://localhost:9000}"
+    local endpoint_public="${S3_ENDPOINT_PUBLIC:-}"
+    local access_key="${S3_ACCESS_KEY:-minioadmin}"
+    local secret_key="${S3_SECRET_KEY:-minioadmin}"
+    local bucket="${S3_BUCKET:-maturidi-media}"
+    case "$provider" in
+        local)
+            hard "STORAGE_PROVIDER is 'local' (the default when unset) — with APP_ENV=production the binary refuses to boot (storage.rs validate_storage_config, ADR-162). Set STORAGE_PROVIDER=s3 and the S3_* variables."
+            return ;;
+        s3|minio) ok "STORAGE_PROVIDER=$provider (S3-compatible, required in production — ADR-162)" ;;
+        *)
+            hard "STORAGE_PROVIDER is '$provider' — unknown; the binary accepts only s3 / minio in production (local is dev/test only)"
+            return ;;
+    esac
+    if is_unset "$endpoint"; then
+        hard "S3_ENDPOINT is empty"
+    elif is_internal_host "$(endpoint_host "$endpoint")"; then
+        hard "S3_ENDPOINT uses an internal host (or is unset — the default is localhost): the bucket would not be reachable from the deployment"
+    else
+        ok "S3_ENDPOINT is set to a reachable-looking host ($(endpoint_host "$endpoint"))"
+    fi
+    if is_unset "$endpoint_public"; then
+        hard "S3_ENDPOINT_PUBLIC is empty: presigned URLs would expose the internal S3_ENDPOINT host to browsers"
+    elif is_internal_host "$(endpoint_host "$endpoint_public")"; then
+        hard "S3_ENDPOINT_PUBLIC uses an internal host: presigned URLs would not be browser-reachable"
+    else
+        ok "S3_ENDPOINT_PUBLIC is set to a public-looking host ($(endpoint_host "$endpoint_public"))"
+    fi
+    if is_weak_s3_secret "$access_key" 16; then
+        hard "S3_ACCESS_KEY is empty, a placeholder, or too short (min 16 characters)"
+    else
+        ok "S3_ACCESS_KEY is set (>= 16 chars, not a placeholder)"
+    fi
+    if is_weak_s3_secret "$secret_key" 32; then
+        hard "S3_SECRET_KEY is empty, a placeholder, or too short (min 32 characters)"
+    else
+        ok "S3_SECRET_KEY is set (>= 32 chars, not a placeholder)"
+    fi
+    if is_valid_bucket "$bucket"; then
+        ok "S3_BUCKET is a valid bucket name"
+    else
+        hard "S3_BUCKET is empty or invalid (3-63 chars: lowercase letters, digits, dots, hyphens)"
+    fi
+    if [ -n "${STORAGE_SIGNING_SECRET:-}" ] && [ "${STORAGE_SIGNING_SECRET:-}" = "${ENCRYPTION_KEY:-}" ]; then
+        hard "STORAGE_SIGNING_SECRET must not equal ENCRYPTION_KEY (secret reuse, ADR-162)"
+    fi
+    info "S3_REGION=${S3_REGION:-us-east-1} (Cloudflare R2 uses 'auto'; check it matches the provider)"
+    info "Uploads go to the bucket, so no Railway Volume is needed (ADR-162 rejected one)."
+}
+
+# Step 1 mail/SMS rules (ADR-158). The transports are real: an unset
+# transport is not a stub success, it is an honest delivery error that
+# the auth flows log and continue past. So it is DEGRADED, not NO-GO —
+# but registration / reset / phone verification cannot complete.
+check_mail_sms() {
+    if ! is_unset "${RESEND_API_KEY:-}"; then
+        ok "RESEND_API_KEY is set — email goes through the Resend HTTPS API (preferred; Railway blocks SMTP ports)"
+        if ! is_unset "${SMTP_HOST:-}"; then
+            info "SMTP_HOST is also set — Resend wins (mail.rs order); SMTP is not used"
+        fi
+    elif ! is_unset "${SMTP_HOST:-}"; then
+        ok "SMTP_HOST is set — email goes through SMTP STARTTLS on port ${SMTP_PORT:-587}"
+        warn "Email uses SMTP: Railway blocks outbound SMTP on many plans — prefer RESEND_API_KEY and prove delivery on staging (blocker #1)"
+        if is_unset "${SMTP_USER:-}"; then
+            info "SMTP_USER is unset — SMTP sends without login"
+        fi
+    else
+        warn "Neither RESEND_API_KEY nor SMTP_HOST is set — every email send returns an honest error (ADR-158): verification and password-reset emails are NOT delivered"
+        DEGRADED_COUNT=$((DEGRADED_COUNT + 1)); DEGRADED_ITEMS+=("Email transport unset — verification / password-reset emails fail honestly (ADR-158)")
+    fi
+    if { ! is_unset "${RESEND_API_KEY:-}" || ! is_unset "${SMTP_HOST:-}"; } \
+        && [ "${SMTP_FROM:-noreply@example.com}" = "noreply@example.com" ]; then
+        warn "SMTP_FROM is the default noreply@example.com — set a sender on a domain verified with the mail provider (Resend rejects unverified senders)"
+    fi
+    if is_unset "${SMS_API_KEY:-}"; then
+        warn "SMS_API_KEY is not set — phone-code SMS sends return an honest error (ADR-158)"
+        DEGRADED_COUNT=$((DEGRADED_COUNT + 1)); DEGRADED_ITEMS+=("SMS transport unset — phone verification codes fail honestly (ADR-158)")
+    else
+        ok "SMS_API_KEY is set (provider ${SMS_PROVIDER:-kavenegar})"
+        if is_unset "${SMS_SENDER:-}"; then
+            info "SMS_SENDER is unset — Kavenegar uses the account's default line"
+        fi
+    fi
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) DRY_RUN=1; shift ;;
+        --env-only) ENV_ONLY=1; shift ;;
         --env-file) ENV_FILE="${2:-}"; [ -n "$ENV_FILE" ] || { say "ERROR: --env-file needs a path"; exit 1; }; shift 2 ;;
         --env-file=*) ENV_FILE="${1#--env-file=}"; shift ;;
         --help|-h) usage; exit 0 ;;
@@ -239,7 +399,15 @@ if [ "$DRY_RUN" -eq 1 ]; then
     say "  [dry-run]     (new public API origin), REDIS_URL (new Redis), SIDECAR_URL"
     say "  [dry-run]     (NEW Python sidecar service, never the live API; optional —"
     say "  [dry-run]     unset means the 8 sidecar routes answer 503, ADR-134), PORT,"
-    say "  [dry-run]     STORAGE_PROVIDER=local, STORAGE_LOCAL_DIR."
+    say "  [dry-run]     STORAGE_PROVIDER=s3 (or its alias minio) — the binary exits 1"
+    say "  [dry-run]     on 'local' when APP_ENV=production (ADR-162), plus S3_ENDPOINT,"
+    say "  [dry-run]     S3_ENDPOINT_PUBLIC (public, not internal hosts), S3_ACCESS_KEY"
+    say "  [dry-run]     (>= 16 chars), S3_SECRET_KEY (>= 32 chars), S3_BUCKET (valid name),"
+    say "  [dry-run]     S3_REGION — mirrored from storage.rs validate_storage_config."
+    say "  [dry-run]   MAIL/SMS (ADR-158, real transports): RESEND_API_KEY (preferred) or"
+    say "  [dry-run]     SMTP_HOST (+ SMTP_PORT/USER/PASSWORD/FROM); SMS_API_KEY (+ SMS_SENDER)."
+    say "  [dry-run]     Unset = DEGRADED: verification/reset mail or phone codes fail honestly."
+    say "  [dry-run]   CORS: CORS_ALLOW_ORIGINS (web/CRM origins; /ws/events Origin check)."
     say "  [dry-run]   CONDITIONAL: TURNSTILE_SECRET_KEY (if CAPTCHA_ENABLED != false),"
     say "  [dry-run]     GITHUB_DISPATCH_TOKEN + GITHUB_REPO (only for /admin/builds/rebuild),"
     say "  [dry-run]     BUILDS_SERVICE_TOKEN (only for the build-release callback)."
@@ -247,9 +415,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
     say "  [dry-run]     when unset, Step 7 is skipped), NISAB_PRICE_URL, ENCRYPTION_KEYS,"
     say "  [dry-run]     TRUSTED_PROXIES,"
     say "  [dry-run]     TURNSTILE_SITE_KEY, ACCESS_TOKEN_EXPIRE_MINUTES, ENCRYPTION_KEY_VERSION."
-    say "  [dry-run]   Would also warn: RESEND_API_KEY / SMTP_* / SMS_* / SENTRY_DSN /"
-    say "  [dry-run]     OTEL_EXPORTER_OTLP_ENDPOINT / CLAMAV_* / S3_* are NOT read by the"
-    say "  [dry-run]     Rust binary (see README §5). CORS_ALLOW_ORIGINS IS read — but only"
+    say "  [dry-run]   Would also warn: SENTRY_DSN / OTEL_EXPORTER_OTLP_ENDPOINT /"
+    say "  [dry-run]     LOG_FORMAT / CLAMAV_HOST / CLAMAV_PORT are NOT read by the Rust"
+    say "  [dry-run]     binary (see README §5.3). CORS_ALLOW_ORIGINS IS read — but only"
     say "  [dry-run]     for the /ws/events Origin check (ADR-135); the widget CORS"
     say "  [dry-run]     wildcard is still deploy-layer (ADR-121)."
 else
@@ -309,12 +477,11 @@ else
         esac
     fi
     # --- values with defaults that must still be right ---
-    if [ "${STORAGE_PROVIDER:-local}" != "local" ]; then
-        hard "STORAGE_PROVIDER is '${STORAGE_PROVIDER}' — the Rust binary implements ONLY 'local' (ADR-015); anything else answers 503 storage_not_configured"
-    else
-        ok "STORAGE_PROVIDER=local (only provider the Rust binary implements, ADR-015)"
-    fi
-    info "STORAGE_LOCAL_DIR=${STORAGE_LOCAL_DIR:-./storage} — on Railway this path needs a persistent Volume attached, or uploaded files vanish on redeploy (see README §3)."
+    # --- durable storage (ADR-162) — mirrors storage.rs validate_storage_config ---
+    # main.rs calls validate_storage_config and exits 1 on any problem when
+    # APP_ENV=production, so every rule below is a hard failure: a config
+    # that fails here is a binary that never boots.
+    check_storage
     if [ -n "${PORT:-}" ]; then ok "PORT is set (Railway injects it; default 8000)"; else info "PORT is unset — the binary defaults to 8000 (Railway normally injects PORT)"; fi
     # --- conditional requirements ---
     if [ "${CAPTCHA_ENABLED:-true}" != "false" ]; then
@@ -344,18 +511,38 @@ else
         if [ -z "${ENCRYPTION_KEY_VERSION:-}" ]; then warn "ENCRYPTION_KEYS is set but ENCRYPTION_KEY_VERSION is empty (default 1) — verify the current key version is inside ENCRYPTION_KEYS"; else ok "ENCRYPTION_KEYS rotation map is set (version ${ENCRYPTION_KEY_VERSION:-1})"; fi
     fi
     if [ -n "${TRUSTED_PROXIES:-}" ]; then info "TRUSTED_PROXIES is set — verify it lists only the Railway proxy"; fi
+    if is_unset "${CORS_ALLOW_ORIGINS:-}"; then
+        warn "CORS_ALLOW_ORIGINS is unset — the /ws/events Origin check then accepts ANY browser origin (routes_lift.rs origin_allowed, ADR-135). Set it to the web + CRM origins (comma-separated). General HTTP CORS is not in the binary yet (blocker #16)."
+    else
+        ok "CORS_ALLOW_ORIGINS is set (read for the /ws/events Origin check, ADR-135)"
+    fi
+    # --- mail / SMS (ADR-158: real transports, honest failure) ---
+    check_mail_sms
     # --- vars operators expect to matter but the Rust binary does NOT read ---
-    # (CORS_ALLOW_ORIGINS is NOT in this list: it IS read, for the /ws/events
-    # Origin check — ADR-135/ADR-148. Only the widget wildcard is deploy-layer.)
-    for v in RESEND_API_KEY SMTP_HOST SMTP_PORT SMTP_USER SMTP_PASSWORD SMTP_FROM SMS_PROVIDER SMS_API_KEY SENTRY_DSN OTEL_EXPORTER_OTLP_ENDPOINT CLAMAV_HOST S3_ENDPOINT S3_ACCESS_KEY S3_SECRET_KEY S3_BUCKET S3_REGION; do
+    # (CORS_ALLOW_ORIGINS, RESEND_*, SMTP_*, SMS_* and S3_* ARE read — ADR-135,
+    # ADR-158, ADR-162 — so they are not in this list.)
+    for v in SENTRY_DSN OTEL_EXPORTER_OTLP_ENDPOINT LOG_FORMAT CLAMAV_HOST CLAMAV_PORT; do
         if [ -n "${!v:-}" ]; then
-            warn "$v is set but the Rust binary does NOT read it (see README §5). Do not assume it takes effect."
+            warn "$v is set but the Rust binary does NOT read it (see README §5.3). Do not assume it takes effect."
         fi
     done
-    if [ -n "${RESEND_API_KEY:-}" ] || [ -n "${SMTP_HOST:-}" ]; then
-        warn "Email delivery does NOT happen from the Rust binary (mail.rs is a stub, ADR-015): verification / reset emails are logged, not sent. This is a known cutover gap — see README §5. Registration flows that need email will not deliver mail until a mailer/sidecar exists."
-        DEGRADED_COUNT=$((DEGRADED_COUNT + 1)); DEGRADED_ITEMS+=("Email/SMS delivery is a stub in the Rust binary (ADR-015) — verification and password-reset emails are logged, not sent")
+fi
+
+if [ "$ENV_ONLY" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
+    say ""
+    say "=================================================================="
+    say "--env-only: Steps 2–7 skipped (no DB, Redis or HTTP was contacted)."
+    say "  Hard failures : $HARD_FAILS"
+    say "  Warnings      : $WARN_COUNT"
+    say "  Degraded items: $DEGRADED_COUNT"
+    if [ "$DEGRADED_COUNT" -gt 0 ]; then
+        for d in "${DEGRADED_ITEMS[@]}"; do say "    - $d"; done
     fi
+    say "=================================================================="
+    if [ "$HARD_FAILS" -gt 0 ]; then say "Result: NO-GO (env only, exit 1)."; exit 1; fi
+    if [ "$DEGRADED_COUNT" -gt 0 ]; then say "Result: DEGRADED (env only, exit 2)."; exit 2; fi
+    say "Result: ENV OK (exit 0). Run without --env-only for the full preflight."
+    exit 0
 fi
 
 # ================================================== Step 2: Postgres + Redis
@@ -364,7 +551,8 @@ say "Step 2 — Postgres connectivity (read-only probes)"
 if [ "$DRY_RUN" -eq 1 ]; then
     say "  [dry-run] Would run (read-only): psql SELECT 1; SELECT version();"
     say "            pg_extension check for vector + pg_trgm;"
-    say "            alembic_version check (expect f2a3b4c5d6e7);"
+    say "            alembic_version check (expect ${EXPECTED_ALEMBIC_HEAD:-<missing>},"
+    say "            read from scripts/locked-base.env — ADR-169);"
     say "            information_schema check for ~30 core tables;"
     say "            domain_events outbox counts (pending / dead-letter)."
     say "  [dry-run] Would also PING Redis (redis-cli, or a python3 RESP PING"
@@ -430,11 +618,12 @@ fi
 # ==================================================== Step 4: schema check
 say ""
 say "Step 4 — Schema check (the Rust binary has NO migrations)"
-say "  Expected: original-repo alembic history applied to the NEW database"
-say "  (head f2a3b4c5d6e7, 50 revisions). TEST_SCHEMA in rust/app/src/db.rs"
-say "  is TEST-ONLY (sqlite in-memory) and is never applied to production."
+say "  Expected: original-repo alembic history at the locked commit applied"
+say "  to the NEW database (head ${EXPECTED_ALEMBIC_HEAD:-<missing>} from"
+say "  scripts/locked-base.env). TEST_SCHEMA in rust/app/src/db.rs is"
+say "  TEST-ONLY and is never applied to production."
 if [ "$DRY_RUN" -eq 1 ]; then
-    say "  [dry-run] Would check alembic_version.version_num = f2a3b4c5d6e7 and the"
+    say "  [dry-run] Would check alembic_version.version_num = ${EXPECTED_ALEMBIC_HEAD:-<missing>} and the"
     say "            presence of the core tables listed below (information_schema)."
 else
     if is_unset "${DATABASE_URL:-}" || ! command -v psql >/dev/null 2>&1; then
@@ -457,17 +646,21 @@ else
         esac
         # Alembic head.
         ALEM_VERSION="$(psql "$DATABASE_URL" -tA -c "SELECT version_num FROM alembic_version" 2>/dev/null || true)"
-        if [ -z "$ALEM_VERSION" ]; then
-            hard "alembic_version table is missing or unreadable — the schema has NOT been applied. Apply it first: from the ORIGINAL repo checkout (rust-base) run: alembic upgrade head  (against the NEW database only), or restore a backup of the live database. See README §4."
-        elif [ "$ALEM_VERSION" = "f2a3b4c5d6e7" ]; then
-            ok "alembic_version = f2a3b4c5d6e7 (expected head)"
+        if [ -z "$EXPECTED_ALEMBIC_HEAD" ]; then
+            hard "Cannot read ALEMBIC_HEAD (12 hex chars) from $LOCKED_BASE_FILE — the expected head has a single source (ADR-169); restore that file"
+        elif [ -z "$ALEM_VERSION" ]; then
+            hard "alembic_version table is missing or unreadable — the schema has NOT been applied. Apply it first with the explicit release step: scripts/release-migrate.sh (original repo at LOCKED_COMMIT, NEW database only), or restore a backup of the live database. See README §4."
+        elif [ "$ALEM_VERSION" = "$EXPECTED_ALEMBIC_HEAD" ]; then
+            ok "alembic_version = $EXPECTED_ALEMBIC_HEAD (expected head, scripts/locked-base.env)"
         else
-            hard "alembic_version = $ALEM_VERSION, expected f2a3b4c5d6e7 — the schema is at a different revision. Run 'alembic upgrade head' from the rust-base checkout (or re-check the head if the base moved)."
+            hard "alembic_version = $ALEM_VERSION, expected $EXPECTED_ALEMBIC_HEAD (scripts/locked-base.env) — the schema is at a different revision. A restore of the live DB lands at the live head; re-lock the Rust port to it first (blocker #14), never downgrade the DB. A fresh DB: run scripts/release-migrate.sh."
         fi
         # Core tables the Rust binary reads/writes (subset of TEST_SCHEMA's
-        # 119 tables — one per module family, enough to catch a missing/partial
-        # schema; a full 119-table diff belongs in CI, not in this script).
-        CORE_TABLES="users sessions refresh_tokens platform_settings domain_events audit_logs roles permissions api_keys home_sections articles article_categories fiqh_topics fiqh_knowledge_chunks ingestion_runs library_items item_subtitles courses lessons certificates payment_intents donations hifz_attempts hifz_tests social_posts sync_changelog telegram_published religious_places user_devices notifications"
+        # 124 tables — one per module family, enough to catch a missing/partial
+        # schema; a full 124-table diff belongs in CI, not in this script).
+        # hifz_dispute_feedback + children_progress prove the two newest
+        # migrations (0bbafe04a61a, 0f64b32a1eae) are applied.
+        CORE_TABLES="users sessions refresh_tokens platform_settings domain_events audit_logs roles permissions api_keys home_sections articles article_categories fiqh_topics fiqh_knowledge_chunks ingestion_runs library_items item_subtitles courses lessons certificates payment_intents donations hifz_attempts hifz_tests social_posts sync_changelog telegram_published religious_places user_devices notifications hifz_dispute_feedback children_progress"
         MISSING=""
         for t in $CORE_TABLES; do
             EXISTS="$(psql "$DATABASE_URL" -tA -c "SELECT to_regclass('public.$t')" 2>/dev/null || true)"
@@ -598,8 +791,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
     say "  [dry-run]   github-api:     https://api.github.com (any HTTP response)."
     say "  [dry-run]   telegram-api:   https://api.telegram.org (any HTTP response; informational —"
     say "  [dry-run]                   sends still degrade to failed without a bot token, ADR-115)."
-    say "  [dry-run]   resend-api:     https://api.resend.com (any HTTP response; informational —"
-    say "  [dry-run]                   the Rust mailer is a stub regardless, ADR-015)."
+    say "  [dry-run]   resend-api:     https://api.resend.com (any HTTP response; DOWN counts"
+    say "  [dry-run]                   only when RESEND_API_KEY is set, ADR-158)."
     say "  [dry-run]   ARQ workers (critical/ai/media/telegram/notifications/analytics),"
     say "  [dry-run]   the subtitle worker, certificate renderer and media pipeline"
     say "  [dry-run]   have NO HTTP endpoint: they are checked via the DB queue counts"
@@ -659,9 +852,11 @@ else
         sidecar_row "telegram-api" "Telegram Bot API reachability ONLY (ADR-115)" "DOWN" "unreachable — Telegram sends/distribution cannot work at all"
     fi
     if http_probe "https://api.resend.com" "any"; then
-        sidecar_row "resend-api" "Email reachability ONLY (ADR-015)" "UP" "reachable (HTTP ${PROBE_CODE}) — informational: the Rust mailer is a STUB, so reachability changes nothing"
+        sidecar_row "resend-api" "Email delivery via Resend (ADR-158)" "UP" "reachable (HTTP ${PROBE_CODE}); delivery itself is proven only by a real send (blocker #1)"
+    elif is_unset "${RESEND_API_KEY:-}"; then
+        sidecar_row "resend-api" "Email delivery via Resend (ADR-158)" "n/a" "unreachable, but RESEND_API_KEY is unset so Resend is not the transport"
     else
-        sidecar_row "resend-api" "Email reachability ONLY (ADR-015)" "DOWN" "unreachable — and the Rust mailer is a stub regardless (ADR-015)"
+        sidecar_row "resend-api" "Email delivery via Resend (ADR-158)" "DOWN" "unreachable — every email send fails honestly until Resend is reachable"
     fi
     # --- Workers with no HTTP endpoint: report what the DB + dashboard say ---
     say ""
@@ -700,7 +895,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     say "  [dry-run]   GET \$RUST_API_URL/ready -> 200 {status: ready, db: ok}"
     say "  [dry-run]   GET \$RUST_API_URL/api/v1/health -> 200, media_tools.ready false"
     say "  [dry-run]   GET \$RUST_API_URL/metrics -> 200 text/plain, has http_requests_total"
-    say "  [dry-run]   GET \$RUST_API_URL/openapi.json -> 200, has 471 route+method combos"
+    say "  [dry-run]   GET \$RUST_API_URL/openapi.json -> 200, has 487 route+method combos"
     say "  [dry-run]   GET \$RUST_API_URL/static/__cutover_probe__ -> 404"
     say "  [dry-run]   GET \$RUST_API_URL/docs -> 404 (dev-only in Python too)"
     say "  [dry-run]   GET \$RUST_API_URL/__cutover_unknown_path__ -> 404 http_error envelope"
@@ -746,7 +941,7 @@ else
         else
             hard "GET /metrics -> ${METRICS_CODE:-000} (expected 200 with http_requests_total)"
         fi
-        # --- /openapi.json (generated from the live router: 471 combos) ---
+        # --- /openapi.json (generated from the live router: 487 combos) ---
         OPENAPI_BODY="$(curl --max-time 10 -s "$API/openapi.json" 2>/dev/null || true)"
         OPENAPI_CODE="$(curl --max-time 10 -s -o /dev/null -w '%{http_code}' "$API/openapi.json" 2>/dev/null || echo 000)"
         if [ "$OPENAPI_CODE" = "200" ] && printf '%s' "$OPENAPI_BODY" | grep -q '"/api/v1/fatwa/ask"'; then

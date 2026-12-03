@@ -737,6 +737,285 @@ async fn sidecar_sse_streams() {
     assert!(rest_text.contains("[DONE]"), "rest: {rest_text}");
 }
 
+// ===================== sidecar boundary (audit B4/B5/B6) =====================
+
+fn fatwa_post(uri: &str) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 43111))))
+        .body(Body::from("{\"question\": \"hi\"}"))
+        .unwrap()
+}
+
+/// A mock whose fatwa/ask answers `status` with `content_type` + `body`.
+async fn mock_sidecar_status(
+    status: StatusCode,
+    content_type: &'static str,
+    body: &'static str,
+) -> SocketAddr {
+    let router = Router::new().route(
+        "/api/v1/fatwa/ask",
+        post(
+            move || async move { (status, [("content-type", content_type)], body).into_response() },
+        ),
+    );
+    serve(router).await
+}
+
+#[tokio::test]
+async fn sidecar_gateway_html_502_504_503_get_the_envelope() {
+    // B5: an edge/crash page (HTML 502, plain 504, HTML 503) is not the
+    // sidecar's answer — the client gets the route's 503 envelope.
+    for status in [
+        StatusCode::BAD_GATEWAY,
+        StatusCode::GATEWAY_TIMEOUT,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        let addr = mock_sidecar_status(
+            status,
+            "text/html",
+            "<html>Application failed to respond</html>",
+        )
+        .await;
+        let mut config = test_config();
+        config.sidecar_url = Some(format!("http://{addr}"));
+        let env = Env::sqlite_with(config).await;
+        let (got, body) = env.call(fatwa_post("/api/v1/fatwa/ask")).await;
+        assert_eq!(got, StatusCode::SERVICE_UNAVAILABLE, "{status}: {body}");
+        assert_eq!(err_code(&body), "fatwa_ask_unavailable", "{status}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn sidecar_json_errors_and_4xx_pass_through() {
+    // B5 boundary: the sidecar's own JSON 503 and a 4xx are its real
+    // answer and reach the client verbatim.
+    for (status, body_text, code) in [
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{\"error\":{\"code\":\"llm_unavailable\",\"message\":\"x\"}}",
+            "llm_unavailable",
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "{\"error\":{\"code\":\"quota_exceeded\",\"message\":\"x\"}}",
+            "quota_exceeded",
+        ),
+    ] {
+        let addr = mock_sidecar_status(status, "application/json", body_text).await;
+        let mut config = test_config();
+        config.sidecar_url = Some(format!("http://{addr}"));
+        let env = Env::sqlite_with(config).await;
+        let (got, body) = env.call(fatwa_post("/api/v1/fatwa/ask")).await;
+        assert_eq!(got, status, "{body}");
+        assert_eq!(err_code(&body), code, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn sidecar_long_stream_is_not_cut_by_the_route_timeout() {
+    // B4: the route timeout bounds time-to-headers only. With it forced
+    // to 1 s, a stream that keeps producing for ~2.4 s (a chunk every
+    // 300 ms) must arrive whole, through [DONE].
+    use futures_util::StreamExt;
+    let router = Router::new().route(
+        "/api/v1/fatwa/ask",
+        post(|| async {
+            let stream = futures_util::stream::unfold(0u8, |i| async move {
+                if i > 8 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let chunk = if i == 8 {
+                    "data: [DONE]\n\n".to_string()
+                } else {
+                    format!("data: {{\"type\": \"token\", \"token\": \"t{i}\"}}\n\n")
+                };
+                Some((
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk)),
+                    i + 1,
+                ))
+            });
+            (
+                StatusCode::OK,
+                [("content-type", "text/event-stream")],
+                Body::from_stream(stream),
+            )
+                .into_response()
+        }),
+    );
+    let addr = serve(router).await;
+    let mut config = test_config();
+    config.sidecar_url = Some(format!("http://{addr}"));
+    config.sidecar_timeout_secs = 1;
+    config.sidecar_stream_idle_secs = 2;
+    let env = Env::sqlite_with(config).await;
+    let res = env
+        .router()
+        .oneshot(fatwa_post("/api/v1/fatwa/ask?stream=true"))
+        .await
+        .expect("oneshot");
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut stream = res.into_body().into_data_stream();
+    let mut all = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("stream must finish")
+    {
+        all.extend_from_slice(&chunk.expect("chunk ok"));
+    }
+    let text = String::from_utf8_lossy(&all).to_string();
+    assert!(text.contains("\"t7\""), "every token arrived: {text}");
+    assert!(text.contains("[DONE]"), "stream finished: {text}");
+    assert!(
+        !text.contains("\"type\":\"error\""),
+        "no error event: {text}"
+    );
+}
+
+#[tokio::test]
+async fn sidecar_stalled_sse_ends_with_error_event_and_done() {
+    // B4: a stream that goes silent past the idle bound after the
+    // headers ends with Python's error-event shape + [DONE] instead of
+    // hanging or being cut without a terminator.
+    use futures_util::StreamExt;
+    let router = Router::new().route(
+        "/api/v1/fatwa/ask",
+        post(|| async {
+            let stream = futures_util::stream::unfold(0u8, |i| async move {
+                match i {
+                    0 => Some((
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(
+                            "data: {\"type\": \"token\", \"token\": \"a\"}\n\n",
+                        )),
+                        1,
+                    )),
+                    _ => {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        None
+                    }
+                }
+            });
+            (
+                StatusCode::OK,
+                [("content-type", "text/event-stream")],
+                Body::from_stream(stream),
+            )
+                .into_response()
+        }),
+    );
+    let addr = serve(router).await;
+    let mut config = test_config();
+    config.sidecar_url = Some(format!("http://{addr}"));
+    config.sidecar_stream_idle_secs = 1;
+    let env = Env::sqlite_with(config).await;
+    let started = std::time::Instant::now();
+    let res = env
+        .router()
+        .oneshot(fatwa_post("/api/v1/fatwa/ask?stream=true"))
+        .await
+        .expect("oneshot");
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut stream = res.into_body().into_data_stream();
+    let mut all = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("idle bound must end the stream")
+    {
+        all.extend_from_slice(&chunk.expect("sse ends cleanly"));
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "ended by the idle bound"
+    );
+    let text = String::from_utf8_lossy(&all).to_string();
+    assert!(text.contains("\"token\": \"a\""), "{text}");
+    assert!(
+        text.contains("{\"error\":\"fatwa_ask_unavailable\",\"type\":\"error\"}")
+            || text.contains("{\"type\":\"error\",\"error\":\"fatwa_ask_unavailable\"}"),
+        "error event: {text}"
+    );
+    assert!(text.trim_end().ends_with("data: [DONE]"), "{text}");
+}
+
+#[tokio::test]
+async fn sidecar_stalled_non_stream_body_aborts() {
+    // B4, non-SSE: headers then silence. The client must see a body
+    // error (connection abort), never a silently truncated body.
+    use futures_util::StreamExt;
+    let router = Router::new().route(
+        "/api/v1/fatwa/ask",
+        post(|| async {
+            let stream = futures_util::stream::unfold(0u8, |i| async move {
+                match i {
+                    0 => Some((
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from("{\"part")),
+                        1,
+                    )),
+                    _ => {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        None
+                    }
+                }
+            });
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                Body::from_stream(stream),
+            )
+                .into_response()
+        }),
+    );
+    let addr = serve(router).await;
+    let mut config = test_config();
+    config.sidecar_url = Some(format!("http://{addr}"));
+    config.sidecar_stream_idle_secs = 1;
+    let env = Env::sqlite_with(config).await;
+    let res = env
+        .router()
+        .oneshot(fatwa_post("/api/v1/fatwa/ask"))
+        .await
+        .expect("oneshot");
+    let mut stream = res.into_body().into_data_stream();
+    let mut saw_error = false;
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("idle bound must end the body")
+    {
+        if chunk.is_err() {
+            saw_error = true;
+            break;
+        }
+    }
+    assert!(
+        saw_error,
+        "a stalled non-stream body is aborted, not truncated"
+    );
+}
+
+#[tokio::test]
+async fn sidecar_connect_timeout_is_short_and_separate() {
+    // B6: a black-holed sidecar (non-routable address: SYN dropped or
+    // unreachable) answers the 503 envelope within the connect bound,
+    // not the route's time-to-headers bound (30 s here).
+    let mut config = test_config();
+    config.sidecar_url = Some("http://10.255.255.1:81".to_string());
+    config.sidecar_timeout_secs = 30;
+    config.sidecar_connect_timeout_secs = 1;
+    let env = Env::sqlite_with(config).await;
+    let started = std::time::Instant::now();
+    let (status, body) = env.call(fatwa_post("/api/v1/fatwa/ask")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(err_code(&body), "fatwa_ask_unavailable");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "connect bound, not the 30 s route bound: {:?}",
+        started.elapsed()
+    );
+}
+
 // ============================ storage / SigV4 ============================
 
 // AWS's published example keys (not real secrets) — the reference

@@ -47,9 +47,9 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::{
-    audit::log_audit,
+    audit::{log_audit, log_audit_tx},
     authn::{authenticate, client_ip, require_permission, AuthCtx},
-    db::{utc_now, Arg, Db, DynRow, IntoArg},
+    db::{utc_now, Arg, Db, DynRow, IntoArg, Tx},
     errors::{ApiError, ApiResult},
     settings::{get_setting, get_typed_setting},
     storage::{put_object, read_bytes},
@@ -272,15 +272,15 @@ struct Donation {
 
 impl Donation {
     fn from_row(row: &DynRow) -> Result<Self, ApiError> {
-        // `donations.amount` is INTEGER in TEST_SCHEMA (ADR-028: read
-        // as i32); production is BigInteger.
+        // `donations.amount` is BIGINT in production (BigInteger) and,
+        // since ADR-186, in TEST_SCHEMA too: read as i64.
         Ok(Self {
             id: row.try_get::<Uuid, _>("id")?,
             payment_intent_id: row.try_get::<Uuid, _>("payment_intent_id")?,
             gateway: row.try_get::<String, _>("gateway")?,
             gateway_reference: row.try_get::<String, _>("gateway_reference")?,
             status: row.try_get::<String, _>("status")?,
-            amount: row.try_get::<i32, _>("amount")? as i64,
+            amount: row.try_get::<i64, _>("amount")?,
             currency: row.try_get::<String, _>("currency")?,
             campaign_id: row.try_get::<Option<Uuid>, _>("campaign_id")?,
             donor_name: row.try_get::<Option<String>, _>("donor_name")?,
@@ -942,13 +942,39 @@ async fn get_rate_irr(currency: &str) -> Option<(i64, String)> {
 
 // --- finalize (the idempotency heart of callbacks + webhooks) ---------------
 
-/// Mirrors Python `_finalize_success`: donation + ledger + campaign
-/// credit + audit + `donation.completed` event. Re-entrant — if the
-/// intent already succeeded, the existing donation comes back and no
-/// second row is ever created.
+/// Result of booking a donation inside an open transaction.
+enum Finalized {
+    /// This call claimed the intent and booked the donation.
+    Booked(Uuid),
+    /// The intent was not claimable: another path (browser callback,
+    /// webhook, admin approve) finalised it first, or it is cancelled.
+    Lost,
+}
+
+fn intent_closed() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "intent_closed",
+        "این نیت پرداخت بسته شده است",
+    )
+}
+
+/// Claim the intent and book donation + ledger + campaign credit +
+/// audit + `donation.completed` event, all inside `tx`. The claim is a
+/// conditional UPDATE, so of two concurrent finalisers (browser
+/// callback and gateway webhook) exactly one sees `rows_affected == 1`;
+/// the other gets `Finalized::Lost` and books nothing. On Postgres the
+/// loser blocks on the row lock until the winner commits, then
+/// re-checks the predicate; on sqlite writers are serialised. A
+/// `failed` intent is claimable because callers only get here after a
+/// server-side gateway verify (or an admin approve): an unauthenticated
+/// NOK return may have marked it failed, and a verified payment must
+/// still be booked (API audit M-3). A `succeeded` intent with no
+/// donation (partial state written before transactions existed) is
+/// claimable once more so it can be repaired instead of 500ing forever.
 #[allow(clippy::too_many_arguments)]
-async fn finalize_success(
-    db: &Db,
+async fn finalize_success_in(
+    tx: &mut Tx,
     intent: &Intent,
     ref_id: &str,
     actor_type: &str,
@@ -956,24 +982,19 @@ async fn finalize_success(
     ip: Option<&str>,
     ua: Option<&str>,
     campaign_credit_irr: Option<i64>,
-) -> ApiResult<Donation> {
-    if let Some(existing) = get_donation_by_intent(db, intent.id).await? {
-        return Ok(existing);
-    }
-    if intent.status == "succeeded" {
-        if let Some(d) = get_donation_by_ref(db, ref_id).await? {
-            return Ok(d);
-        }
-        return Err(ApiError::internal());
-    }
+) -> ApiResult<Finalized> {
     let now = utc_now();
-    db.execute(
-        "UPDATE payment_intents SET status = 'succeeded', updated_at = ? WHERE id = ?",
-        &[(now).into_arg(), (intent.id).into_arg()],
-    )
-    .await?;
+    let claimed = tx
+        .execute(
+            "UPDATE payment_intents SET status = 'succeeded', updated_at = ? WHERE id = ? AND (status IN ('pending', 'failed') OR (status = 'succeeded' AND NOT EXISTS (SELECT 1 FROM donations WHERE payment_intent_id = ?)))",
+            &[(now).into_arg(), (intent.id).into_arg(), (intent.id).into_arg()],
+        )
+        .await?;
+    if claimed != 1 {
+        return Ok(Finalized::Lost);
+    }
     let donation_id = Uuid::new_v4();
-    db.execute(
+    tx.execute(
         "INSERT INTO donations (id, donor_id, payment_intent_id, campaign_id, gateway, gateway_reference, status, amount, currency, donor_name, created_at) VALUES (?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, ?)",
         &[
             (donation_id).into_arg(),
@@ -989,7 +1010,7 @@ async fn finalize_success(
         ],
     )
     .await?;
-    db.execute(
+    tx.execute(
         "INSERT INTO ledger_entries (id, entry_type, amount, currency, reference, donation_id, created_at) VALUES (?, 'donation_in', ?, ?, ?, ?, ?)",
         &[
             (Uuid::new_v4()).into_arg(),
@@ -1009,20 +1030,20 @@ async fn finalize_success(
         None => None,
     };
     if let (Some(credit), Some(campaign_id)) = (credit.filter(|c| *c != 0), intent.campaign_id) {
-        if let Some(campaign) = get_campaign_by_id(db, campaign_id).await? {
-            db.execute(
-                "UPDATE donation_campaigns SET raised_amount = ?, updated_at = ? WHERE id = ?",
-                &[
-                    (campaign.raised_amount + credit).into_arg(),
-                    (now).into_arg(),
-                    (campaign_id).into_arg(),
-                ],
-            )
-            .await?;
-        }
+        // Atomic increment (rust-code audit H-4): never read-modify-write
+        // the total, so concurrent donations cannot lose a credit.
+        tx.execute(
+            "UPDATE donation_campaigns SET raised_amount = raised_amount + ?, updated_at = ? WHERE id = ?",
+            &[
+                (credit).into_arg(),
+                (now).into_arg(),
+                (campaign_id).into_arg(),
+            ],
+        )
+        .await?;
     }
-    log_audit(
-        db,
+    log_audit_tx(
+        tx,
         actor_id,
         actor_type,
         "finance.donation_succeeded",
@@ -1044,7 +1065,7 @@ async fn finalize_success(
     // (`donate:<key>`), not the event id — unlike the shared
     // `emit_event` helper, which inserts NULL, this writes it
     // directly (FIN-03).
-    db.execute(
+    tx.execute(
         "INSERT INTO domain_events (event_id, idempotency_key, aggregate_type, aggregate_id, event_type, payload, schema_version, source_client, created_at, retry_count) VALUES (?, ?, 'donation', ?, 'donation.completed', ?, 1, 'api', ?, 0)",
         &[
             (Uuid::new_v4()).into_arg(),
@@ -1064,11 +1085,94 @@ async fn finalize_success(
         ],
     )
     .await?;
-    get_donation_by_id(db, donation_id)
-        .await?
-        .ok_or_else(ApiError::internal)
+    Ok(Finalized::Booked(donation_id))
 }
 
+/// After a lost claim or a unique-constraint conflict: the donation the
+/// winning finaliser booked, if there is one.
+async fn existing_donation_after_race(
+    db: &Db,
+    intent: &Intent,
+    ref_id: &str,
+) -> ApiResult<Option<Donation>> {
+    if let Some(d) = get_donation_by_intent(db, intent.id).await? {
+        return Ok(Some(d));
+    }
+    // Legacy rows: a succeeded intent whose donation is only findable
+    // by its gateway reference (Python `_finalize_success` re-entrancy).
+    if intent.status == "succeeded" {
+        if let Some(d) = get_donation_by_ref(db, ref_id).await? {
+            return Ok(Some(d));
+        }
+    }
+    Ok(None)
+}
+
+/// Mirrors Python `_finalize_success`: donation + ledger + campaign
+/// credit + audit + `donation.completed` event, in ONE transaction.
+/// Idempotent — if the intent already succeeded (here or concurrently
+/// on another path), the existing donation comes back and no second
+/// row is ever created.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_success(
+    db: &Db,
+    intent: &Intent,
+    ref_id: &str,
+    actor_type: &str,
+    actor_id: Option<Uuid>,
+    ip: Option<&str>,
+    ua: Option<&str>,
+    campaign_credit_irr: Option<i64>,
+) -> ApiResult<Donation> {
+    if let Some(existing) = get_donation_by_intent(db, intent.id).await? {
+        return Ok(existing);
+    }
+    let mut tx = db.begin().await?;
+    let outcome = finalize_success_in(
+        &mut tx,
+        intent,
+        ref_id,
+        actor_type,
+        actor_id,
+        ip,
+        ua,
+        campaign_credit_irr,
+    )
+    .await;
+    match outcome {
+        Ok(Finalized::Booked(donation_id)) => {
+            tx.commit().await?;
+            get_donation_by_id(db, donation_id)
+                .await?
+                .ok_or_else(ApiError::internal)
+        }
+        Ok(Finalized::Lost) => {
+            tx.rollback().await?;
+            existing_donation_after_race(db, intent, ref_id)
+                .await?
+                .ok_or_else(intent_closed)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            if err.is_conflict() {
+                if let Some(d) = existing_donation_after_race(db, intent, ref_id).await? {
+                    return Ok(d);
+                }
+                // The gateway reference is already booked for a
+                // different intent.
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "duplicate_reference",
+                    "این رسید/هش قبلاً برای اهدای دیگری ثبت شده است",
+                ));
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Mark a still-pending intent failed (conditional, so it never
+/// overwrites a concurrent success) and audit it, in one transaction.
 async fn mark_intent_failed(
     db: &Db,
     intent: &Intent,
@@ -1076,25 +1180,85 @@ async fn mark_intent_failed(
     ip: Option<&str>,
     ua: Option<&str>,
 ) -> ApiResult<()> {
-    db.execute(
-        "UPDATE payment_intents SET status = 'failed', updated_at = ? WHERE id = ?",
-        &[(utc_now()).into_arg(), (intent.id).into_arg()],
-    )
-    .await?;
-    log_audit(
-        db,
-        None,
-        "system",
-        "finance.intent_failed",
-        "payment_intent",
-        Some(&intent.id.to_string()),
-        None,
-        Some(json!({ "status": "failed", "gateway_status": gateway_status })),
-        ip,
-        ua,
-    )
-    .await?;
+    let mut tx = db.begin().await?;
+    let changed = tx
+        .execute(
+            "UPDATE payment_intents SET status = 'failed', updated_at = ? WHERE id = ? AND status = 'pending'",
+            &[(utc_now()).into_arg(), (intent.id).into_arg()],
+        )
+        .await?;
+    if changed == 1 {
+        log_audit_tx(
+            &mut tx,
+            None,
+            "system",
+            "finance.intent_failed",
+            "payment_intent",
+            Some(&intent.id.to_string()),
+            None,
+            Some(json!({ "status": "failed", "gateway_status": gateway_status })),
+            ip,
+            ua,
+        )
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
+}
+
+/// A browser return whose (unauthenticated) status says the payment did
+/// not complete. Anyone holding the Authority can send it, so it never
+/// closes a pending intent on its word alone (API audit M-3): the
+/// gateway is asked once. A verified payment is booked; otherwise the
+/// intent is marked failed — which is no longer terminal, because a
+/// later verified callback or webhook may still book it. When the
+/// gateway is not configured nothing can be verified (and nothing can
+/// have been paid through it), so the intent is marked failed as before.
+#[allow(clippy::too_many_arguments)]
+async fn handle_unpaid_return(
+    state: &AppState,
+    db: &Db,
+    intent: &Intent,
+    verify_authority: &str,
+    gateway_status: &str,
+    ip: Option<&str>,
+    ua: Option<&str>,
+) -> ApiResult<Json<Value>> {
+    if intent.status == "pending" {
+        if let Ok((merchant_key, sandbox)) =
+            gateway_config(db, &state.config, &intent.gateway).await
+        {
+            if let Ok(result) = gateway_verify(
+                &intent.gateway,
+                sandbox,
+                verify_authority,
+                intent.amount,
+                &merchant_key,
+            )
+            .await
+            {
+                let donation =
+                    finalize_success(db, intent, &result.ref_id, "system", None, ip, ua, None)
+                        .await?;
+                return Ok(Json(json!({
+                    "intent_id": intent.id.to_string(),
+                    "status": "succeeded",
+                    "donation_id": donation.id.to_string(),
+                    "gateway_reference": donation.gateway_reference,
+                })));
+            }
+        }
+        mark_intent_failed(db, intent, gateway_status, ip, ua).await?;
+    }
+    // Re-read the (possibly updated) status.
+    let intent = get_intent_by_id(db, intent.id)
+        .await?
+        .ok_or_else(ApiError::internal)?;
+    Ok(Json(json!({
+        "intent_id": intent.id.to_string(),
+        "status": intent.status,
+        "donation_id": Value::Null,
+    })))
 }
 
 // --- donation methods --------------------------------------------------------
@@ -1603,25 +1767,21 @@ pub async fn payment_callback(
         })));
     }
     if status.to_uppercase() != "OK" {
-        if intent.status == "pending" {
-            mark_intent_failed(db, &intent, &status, ip.as_deref(), ua.as_deref()).await?;
-        }
-        // Re-read the (possibly updated) status.
-        let intent = get_intent_by_id(db, intent.id)
-            .await?
-            .ok_or_else(ApiError::internal)?;
-        return Ok(Json(json!({
-            "intent_id": intent.id.to_string(),
-            "status": intent.status,
-            "donation_id": Value::Null,
-        })));
+        return handle_unpaid_return(
+            &state,
+            db,
+            &intent,
+            &authority,
+            &status,
+            ip.as_deref(),
+            ua.as_deref(),
+        )
+        .await;
     }
-    if intent.status == "failed" || intent.status == "cancelled" {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "intent_closed",
-            "این نیت پرداخت بسته شده است",
-        ));
+    // `failed` is not terminal: the server-side verify below decides
+    // (API audit M-3). Only a cancelled intent is closed.
+    if intent.status == "cancelled" {
+        return Err(intent_closed());
     }
     let (merchant_key, sandbox) = gateway_config(db, &state.config, &intent.gateway).await?;
     let result = gateway_verify(
@@ -1703,28 +1863,25 @@ pub async fn idpay_callback(
             "donation_id": donation.map(|d| d.id.to_string()),
         })));
     }
+    let verify_authority = intent.authority.clone().unwrap_or(authority);
     if !matches!(status.as_str(), "1" | "10" | "100" | "101") {
-        if intent.status == "pending" {
-            mark_intent_failed(db, &intent, &status, ip.as_deref(), ua.as_deref()).await?;
-        }
-        let intent = get_intent_by_id(db, intent.id)
-            .await?
-            .ok_or_else(ApiError::internal)?;
-        return Ok(Json(json!({
-            "intent_id": intent.id.to_string(),
-            "status": intent.status,
-            "donation_id": Value::Null,
-        })));
+        return handle_unpaid_return(
+            &state,
+            db,
+            &intent,
+            &verify_authority,
+            &status,
+            ip.as_deref(),
+            ua.as_deref(),
+        )
+        .await;
     }
-    if intent.status == "failed" || intent.status == "cancelled" {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "intent_closed",
-            "این نیت پرداخت بسته شده است",
-        ));
+    // `failed` is not terminal: the server-side verify below decides
+    // (API audit M-3). Only a cancelled intent is closed.
+    if intent.status == "cancelled" {
+        return Err(intent_closed());
     }
     let (merchant_key, sandbox) = gateway_config(db, &state.config, "idpay").await?;
-    let verify_authority = intent.authority.clone().unwrap_or(authority);
     let result = gateway_verify(
         "idpay",
         sandbox,
@@ -1999,18 +2156,34 @@ pub async fn payment_webhook(
         None,
     )
     .await?;
-    db.execute(
-        "INSERT INTO payment_webhook_log (id, gateway, payload_hash, status, processed_at) VALUES (?, ?, ?, 'processed', ?)",
-        &[
-            (Uuid::new_v4()).into_arg(),
-            (gateway_name.clone()).into_arg(),
-            (payload_hash).into_arg(),
-            (utc_now()).into_arg(),
-        ],
-    )
-    .await?;
-    log_audit(
-        db,
+    // Webhook log + audit commit together. Two deliveries of the same
+    // payload racing past the dedupe check both reach here (the
+    // donation itself is idempotent); the loser hits the unique
+    // payload_hash and answers as a duplicate instead of a 500.
+    let mut tx = db.begin().await?;
+    let logged = tx
+        .execute(
+            "INSERT INTO payment_webhook_log (id, gateway, payload_hash, status, processed_at) VALUES (?, ?, ?, 'processed', ?)",
+            &[
+                (Uuid::new_v4()).into_arg(),
+                (gateway_name.clone()).into_arg(),
+                (payload_hash).into_arg(),
+                (utc_now()).into_arg(),
+            ],
+        )
+        .await;
+    match logged {
+        Ok(_) => {}
+        Err(err) if err.is_conflict() => {
+            let _ = tx.rollback().await;
+            return Ok(Json(
+                json!({ "already_processed": true, "status": "duplicate" }),
+            ));
+        }
+        Err(err) => return Err(err),
+    }
+    log_audit_tx(
+        &mut tx,
         None,
         "system",
         "finance.webhook_received",
@@ -2022,6 +2195,7 @@ pub async fn payment_webhook(
         None,
     )
     .await?;
+    tx.commit().await?;
     Ok(Json(
         json!({ "already_processed": false, "status": "processed" }),
     ))
@@ -2982,6 +3156,14 @@ pub async fn admin_fx_rate(
 
 // --- admin: manual review ------------------------------------------------------
 
+fn already_reviewed() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "already_reviewed",
+        "این حمایت قبلاً بازبینی شده است",
+    )
+}
+
 async fn review_manual_donation(
     state: &AppState,
     headers: &HeaderMap,
@@ -3015,11 +3197,7 @@ async fn review_manual_donation(
         ));
     };
     if proof.review_status != "pending" {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "already_reviewed",
-            "این حمایت قبلاً بازبینی شده است",
-        ));
+        return Err(already_reviewed());
     }
     let Some(intent) = get_intent_by_id(db, proof.payment_intent_id).await? else {
         return Err(ApiError::not_found(
@@ -3079,85 +3257,120 @@ async fn review_manual_donation(
         String::new()
     };
     let now = utc_now();
-    if !approve {
-        db.execute(
-            "UPDATE manual_donation_proofs SET review_status = 'rejected', reviewed_by = ?, reviewed_at = ?, review_note = ?, updated_at = ? WHERE id = ?",
-            &[
-                (ctx.user.id).into_arg(),
-                (now).into_arg(),
-                (note.clone()).into_arg(),
-                (now).into_arg(),
-                (id).into_arg(),
-            ],
-        )
-        .await?;
-        db.execute(
-            "UPDATE payment_intents SET status = 'cancelled', updated_at = ? WHERE id = ?",
-            &[(now).into_arg(), (intent.id).into_arg()],
-        )
-        .await?;
-        log_audit(
-            db,
-            Some(ctx.user.id),
-            "user",
-            "finance.manual_donation_rejected",
-            "payment_intent",
-            Some(&intent.id.to_string()),
-            None,
-            Some(json!({ "method": proof.method, "note": note })),
-            ip.as_deref(),
-            ua.as_deref(),
-        )
-        .await?;
-    } else {
-        db.execute(
-            "UPDATE manual_donation_proofs SET review_status = 'approved', reviewed_by = ?, reviewed_at = ?, review_note = ?, amount_irr = ?, fx_rate_irr = ?, fx_source = ?, updated_at = ? WHERE id = ?",
-            &[
-                (ctx.user.id).into_arg(),
-                (now).into_arg(),
-                (note.clone()).into_arg(),
-                (credit_irr).into_arg(),
-                (fx_rate).into_arg(),
-                (fx_source.clone()).into_arg(),
-                (now).into_arg(),
-                (id).into_arg(),
-            ],
-        )
-        .await?;
-        log_audit(
-            db,
-            Some(ctx.user.id),
-            "user",
-            "finance.manual_donation_approved",
-            "payment_intent",
-            Some(&intent.id.to_string()),
-            None,
-            Some(json!({
-                "method": proof.method,
-                "gateway_reference": reference,
-                "note": note,
-                "amount_irr": credit_irr,
-                "fx_rate_irr": fx_rate,
-                "fx_source": fx_source,
-            })),
-            ip.as_deref(),
-            ua.as_deref(),
-        )
-        .await?;
-        let intent = get_intent_by_id(db, intent.id)
+    // The review is one transaction whose first statement claims the
+    // proof (`WHERE review_status = 'pending'`), so two admins clicking
+    // approve at once cannot both book a donation, and a failure
+    // midway leaves the proof pending with no partial rows.
+    let mut tx = db.begin().await?;
+    let reviewed: ApiResult<()> = async {
+        if !approve {
+            let claimed = tx
+                .execute(
+                    "UPDATE manual_donation_proofs SET review_status = 'rejected', reviewed_by = ?, reviewed_at = ?, review_note = ?, updated_at = ? WHERE id = ? AND review_status = 'pending'",
+                    &[
+                        (ctx.user.id).into_arg(),
+                        (now).into_arg(),
+                        (note.clone()).into_arg(),
+                        (now).into_arg(),
+                        (id).into_arg(),
+                    ],
+                )
+                .await?;
+            if claimed != 1 {
+                return Err(already_reviewed());
+            }
+            tx.execute(
+                "UPDATE payment_intents SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'pending'",
+                &[(now).into_arg(), (intent.id).into_arg()],
+            )
+            .await?;
+            log_audit_tx(
+                &mut tx,
+                Some(ctx.user.id),
+                "user",
+                "finance.manual_donation_rejected",
+                "payment_intent",
+                Some(&intent.id.to_string()),
+                None,
+                Some(json!({ "method": proof.method, "note": note })),
+                ip.as_deref(),
+                ua.as_deref(),
+            )
+            .await?;
+        } else {
+            let claimed = tx
+                .execute(
+                    "UPDATE manual_donation_proofs SET review_status = 'approved', reviewed_by = ?, reviewed_at = ?, review_note = ?, amount_irr = ?, fx_rate_irr = ?, fx_source = ?, updated_at = ? WHERE id = ? AND review_status = 'pending'",
+                    &[
+                        (ctx.user.id).into_arg(),
+                        (now).into_arg(),
+                        (note.clone()).into_arg(),
+                        (credit_irr).into_arg(),
+                        (fx_rate).into_arg(),
+                        (fx_source.clone()).into_arg(),
+                        (now).into_arg(),
+                        (id).into_arg(),
+                    ],
+                )
+                .await?;
+            if claimed != 1 {
+                return Err(already_reviewed());
+            }
+            log_audit_tx(
+                &mut tx,
+                Some(ctx.user.id),
+                "user",
+                "finance.manual_donation_approved",
+                "payment_intent",
+                Some(&intent.id.to_string()),
+                None,
+                Some(json!({
+                    "method": proof.method,
+                    "gateway_reference": reference,
+                    "note": note,
+                    "amount_irr": credit_irr,
+                    "fx_rate_irr": fx_rate,
+                    "fx_source": fx_source,
+                })),
+                ip.as_deref(),
+                ua.as_deref(),
+            )
+            .await?;
+            match finalize_success_in(
+                &mut tx,
+                &intent,
+                &reference,
+                "user",
+                Some(ctx.user.id),
+                ip.as_deref(),
+                ua.as_deref(),
+                credit_irr,
+            )
             .await?
-            .ok_or_else(ApiError::internal)?;
-        finalize_success(
-            db,
-            &intent,
-            &reference,
-            "user",
-            Some(ctx.user.id),
-            ip.as_deref(),
-            ua.as_deref(),
-            credit_irr,
-        )
-        .await?;
+            {
+                Finalized::Booked(_) => {}
+                Finalized::Lost => return Err(intent_closed()),
+            }
+        }
+        Ok(())
+    }
+    .await;
+    match reviewed {
+        Ok(()) => tx.commit().await?,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            if err.is_conflict() {
+                // A concurrent approve booked the same gateway
+                // reference first; the proof stays pending, exactly
+                // like Python's rollback on IntegrityError.
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "duplicate_reference",
+                    "این رسید/هش قبلاً برای اهدای دیگری ثبت شده است",
+                ));
+            }
+            return Err(err);
+        }
     }
     let proof = get_proof_by_id(db, id)
         .await?

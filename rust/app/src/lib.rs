@@ -39,6 +39,7 @@ mod adhan;
 mod audit;
 mod auth_service;
 mod authn;
+pub mod boot_checks;
 mod calc_decimal;
 mod calc_engines;
 mod calc_mosaref;
@@ -51,11 +52,14 @@ mod errors;
 mod hifz_logic;
 mod hifz_mutashabihat;
 mod hijri;
+pub mod http_layers;
+pub mod jobs;
 mod jwt;
 mod library_visibility;
 mod localized;
 pub mod mail;
 pub mod mail_templates;
+pub mod net;
 mod quran_data;
 mod quran_providers;
 mod ratelimit;
@@ -66,6 +70,7 @@ mod routes_api_keys;
 mod routes_articles;
 mod routes_auth;
 mod routes_calculators;
+mod routes_children;
 mod routes_content;
 mod routes_fatwa;
 mod routes_finance;
@@ -98,7 +103,9 @@ mod voice_intents;
 mod voice_tts;
 mod workflow;
 
-pub use db::{init_test_schema, Arg, Db, IntoArg, TEST_SCHEMA};
+pub use db::{
+    init_test_schema, parse_pool_max, Arg, Db, IntoArg, Tx, DEFAULT_POOL_MAX, TEST_SCHEMA,
+};
 use errors::ApiError;
 /// Distributed rate limiter — public so integration tests (Wave 9 PR-2)
 /// can exercise its Redis path directly: the limiter is the only
@@ -145,7 +152,12 @@ pub use storage::presigned_url;
 ///
 /// `ORIGIN_URL` was removed at the Wave 8 lift (ADR-133): there is no
 /// origin to proxy to any more.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is hand-written (audit L-3): secrets print as `<redacted>`
+/// (or `<empty>`) and credentials inside URLs are masked, so a
+/// `{:?}` of the config or of `AppState` in a log line or panic message
+/// never leaks key material.
+#[derive(Clone)]
 pub struct Config {
     pub app_env: String,
     pub database_url: Option<String>,
@@ -167,7 +179,8 @@ pub struct Config {
     pub captcha_enabled: bool,
     pub turnstile_site_key: String,
     pub turnstile_secret_key: String,
-    pub trusted_proxies: Vec<String>,
+    /// `TRUSTED_PROXIES` (IPs/CIDRs) + `TRUSTED_PROXY_HOPS` — see `net.rs`.
+    pub trusted_proxies: net::TrustedProxies,
     pub storage_provider: String,
     pub storage_dir: String,
     /// S3-compatible storage (ADR-162): endpoint, public endpoint for
@@ -197,6 +210,106 @@ pub struct Config {
     /// Sidecar forwarder (ADR-159): overrides every route's timeout
     /// at once when > 0; 0 (default) means the per-route values.
     pub sidecar_timeout_secs: u64,
+    /// Sidecar forwarder: the longest silence allowed between two
+    /// body chunks once the upstream headers have arrived (an idle
+    /// timeout, not a total one — a long SSE answer that keeps
+    /// producing is never cut). 0 (default) means 120 s.
+    pub sidecar_stream_idle_secs: u64,
+    /// Sidecar forwarder: TCP connect timeout, separate from the
+    /// time-to-headers timeout. 0 (default) means 5 s.
+    pub sidecar_connect_timeout_secs: u64,
+    /// Job enqueue bridge (ADR-188): `arq` writes ARQ-compatible jobs
+    /// to Redis for the Python workers; anything else (default empty)
+    /// keeps every trigger's honest `enqueued: false`.
+    pub job_bridge: String,
+}
+
+/// `<redacted>` for a set secret, `<empty>` for an unset one — the
+/// value itself never reaches `Debug` output.
+fn redacted(value: &str) -> &'static str {
+    if value.trim().is_empty() {
+        "<empty>"
+    } else {
+        "<redacted>"
+    }
+}
+
+fn redacted_opt(value: Option<&str>) -> &'static str {
+    match value {
+        Some(v) => redacted(v),
+        None => "<unset>",
+    }
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::ratelimit::redact_url;
+        f.debug_struct("Config")
+            .field("app_env", &self.app_env)
+            .field(
+                "database_url",
+                &self.database_url.as_deref().map(redact_url),
+            )
+            .field("redis_url", &redact_url(&self.redis_url))
+            .field("sidecar_url", &self.sidecar_url.as_deref().map(redact_url))
+            .field("cors_allow_origins", &self.cors_allow_origins)
+            .field("ws_heartbeat_interval", &self.ws_heartbeat_interval)
+            .field("ws_heartbeat_timeout", &self.ws_heartbeat_timeout)
+            .field("dispatcher_poll_interval", &self.dispatcher_poll_interval)
+            .field("port", &self.port)
+            .field("jwt_secret", &redacted(&self.jwt_secret))
+            .field(
+                "access_token_expire_minutes",
+                &self.access_token_expire_minutes,
+            )
+            .field("encryption_key", &redacted(&self.encryption_key))
+            .field("encryption_key_version", &self.encryption_key_version)
+            .field("encryption_keys", &redacted(&self.encryption_keys))
+            .field(
+                "storage_signing_secret",
+                &redacted(&self.storage_signing_secret),
+            )
+            .field(
+                "storage_signing_secret_previous",
+                &redacted(&self.storage_signing_secret_previous),
+            )
+            .field("app_base_url", &self.app_base_url)
+            .field("captcha_enabled", &self.captcha_enabled)
+            .field("turnstile_site_key", &self.turnstile_site_key)
+            .field(
+                "turnstile_secret_key",
+                &redacted(&self.turnstile_secret_key),
+            )
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("storage_provider", &self.storage_provider)
+            .field("storage_dir", &self.storage_dir)
+            .field("s3_endpoint", &redact_url(&self.s3_endpoint))
+            .field("s3_endpoint_public", &redact_url(&self.s3_endpoint_public))
+            .field("s3_access_key", &redacted(&self.s3_access_key))
+            .field("s3_secret_key", &redacted(&self.s3_secret_key))
+            .field("s3_bucket", &self.s3_bucket)
+            .field("s3_region", &self.s3_region)
+            .field(
+                "resend_api_key",
+                &redacted_opt(self.resend_api_key.as_deref()),
+            )
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("smtp_user", &self.smtp_user)
+            .field("smtp_password", &redacted(&self.smtp_password))
+            .field("smtp_from", &self.smtp_from)
+            .field("sms_api_key", &redacted_opt(self.sms_api_key.as_deref()))
+            .field("sms_sender", &self.sms_sender)
+            .field("sms_provider", &self.sms_provider)
+            .field("sidecar_timeout_secs", &self.sidecar_timeout_secs)
+            .field("sidecar_stream_idle_secs", &self.sidecar_stream_idle_secs)
+            .field(
+                "sidecar_connect_timeout_secs",
+                &self.sidecar_connect_timeout_secs,
+            )
+            .field("job_bridge", &self.job_bridge)
+            .finish()
+    }
 }
 
 fn env_str(name: &str, default: &str) -> String {
@@ -240,7 +353,7 @@ impl Default for Config {
             captcha_enabled: true,
             turnstile_site_key: String::new(),
             turnstile_secret_key: String::new(),
-            trusted_proxies: Vec::new(),
+            trusted_proxies: net::TrustedProxies::default(),
             storage_provider: "local".to_string(),
             storage_dir: "./storage".to_string(),
             s3_endpoint: "http://localhost:9000".to_string(),
@@ -259,6 +372,9 @@ impl Default for Config {
             sms_sender: String::new(),
             sms_provider: "kavenegar".to_string(),
             sidecar_timeout_secs: 0,
+            sidecar_stream_idle_secs: 0,
+            sidecar_connect_timeout_secs: 0,
+            job_bridge: String::new(),
         }
     }
 }
@@ -292,13 +408,7 @@ impl Config {
             .ok()
             .and_then(|v| v.trim().parse::<u16>().ok())
             .unwrap_or(8000);
-        let trusted_proxies = std::env::var("TRUSTED_PROXIES")
-            .ok()
-            .unwrap_or_default()
-            .split(',')
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
+        let trusted_proxies = net::TrustedProxies::from_env();
         Self {
             app_env,
             database_url,
@@ -363,6 +473,15 @@ impl Config {
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0),
+            sidecar_stream_idle_secs: std::env::var("SIDECAR_STREAM_IDLE_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0),
+            sidecar_connect_timeout_secs: std::env::var("SIDECAR_CONNECT_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0),
+            job_bridge: std::env::var("JOB_BRIDGE").unwrap_or_default(),
         }
     }
 }
@@ -372,6 +491,12 @@ impl Config {
 pub struct AppState {
     pub config: Config,
     pub client: reqwest::Client,
+    /// Client for the sidecar forwarder only: a connect timeout and an
+    /// idle-pool bound but NO total timeout (the forwarder bounds
+    /// time-to-headers and per-chunk idle itself, so a long stream is
+    /// not cut), and no env proxy — the sidecar is a private-network
+    /// service, never reached through an egress proxy.
+    pub sidecar_client: reqwest::Client,
     pub db: Option<Db>,
     pub limiter: Arc<RateLimiter>,
     /// Real request counters for `GET /metrics` (Wave 8 lift).
@@ -405,14 +530,26 @@ impl AppState {
 
     /// Build state with an explicit DB handle (tests).
     pub fn with_db(config: Config, db: Option<Db>) -> Self {
+        let connect_timeout = Duration::from_secs(match config.sidecar_connect_timeout_secs {
+            0 => 5,
+            n => n,
+        });
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .connect_timeout(connect_timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let sidecar_client = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let limiter = Arc::new(RateLimiter::new(config.redis_url.clone()));
         Self {
             config,
             client,
+            sidecar_client,
             db,
             limiter,
             metrics: Arc::new(routes_lift::Metrics::new()),
@@ -915,7 +1052,7 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route(
                 "/api/v1/quran/hifz/attempts/{attempt_id}/stream",
-                get(routes_hifz::hifz_stream_unavailable),
+                get(routes_hifz::hifz_stream),
             )
             .route(
                 "/api/v1/quran/hifz/mistakes/{mistake_id}",
@@ -1019,6 +1156,63 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/v1/quran/hifz/data/purge",
                 post(routes_hifz::data_purge),
+            );
+    }
+    // Quran children section — original PR #205 (ADR-182): 8 public /
+    // authenticated routes + 7 CRM routes (platform.settings).
+    if unit_native("QURAN") {
+        router = router
+            .route(
+                "/api/v1/quran/children/surahs/{surah}/videos",
+                get(routes_children::list_surah_videos),
+            )
+            .route(
+                "/api/v1/quran/children/surahs/{surah}/quiz",
+                get(routes_children::list_surah_quiz),
+            )
+            .route(
+                "/api/v1/quran/children/offline-pack",
+                get(routes_children::offline_pack),
+            )
+            .route(
+                "/api/v1/quran/children/offline-pack/whole-quran",
+                get(routes_children::whole_quran_pack),
+            )
+            .route(
+                "/api/v1/quran/children/surahs/{surah}/quiz/submit",
+                post(routes_children::submit_quiz),
+            )
+            .route(
+                "/api/v1/quran/children/progress/listen",
+                post(routes_children::record_listen),
+            )
+            .route(
+                "/api/v1/quran/children/progress",
+                get(routes_children::get_progress),
+            )
+            .route(
+                "/api/v1/quran/children/dashboard",
+                get(routes_children::dashboard),
+            )
+            .route(
+                "/api/v1/admin/quran/children/surahs/{surah}/videos",
+                post(routes_children::link_video),
+            )
+            .route(
+                "/api/v1/admin/quran/children/surahs/{surah}/videos/order",
+                put(routes_children::reorder_videos),
+            )
+            .route(
+                "/api/v1/admin/quran/children/surahs/{surah}/videos/{item_id}",
+                delete(routes_children::unlink_video),
+            )
+            .route(
+                "/api/v1/admin/quran/children/questions",
+                get(routes_children::list_admin_questions).post(routes_children::create_question),
+            )
+            .route(
+                "/api/v1/admin/quran/children/questions/{question_id}",
+                patch(routes_children::update_question).delete(routes_children::delete_question),
             );
     }
     if unit_native("PLACES") {
@@ -1175,6 +1369,10 @@ pub fn build_router(state: AppState) -> Router {
                     .put(routes_library::admin_update)
                     .delete(routes_library::admin_delete)
                     .layer(DefaultBodyLimit::disable()),
+            )
+            .route(
+                "/api/v1/admin/library/items/{item_id}/permanent",
+                delete(routes_library::purge_item),
             )
             .route(
                 "/api/v1/admin/library/items/{item_id}/transition",
@@ -1997,13 +2195,28 @@ pub fn build_router(state: AppState) -> Router {
     let mut state = state;
     state.openapi_json = Arc::new(spec);
     routes_lift::spawn_realtime_poller(&state);
+    // Middleware stack (security hardening, see http_layers.rs). In
+    // axum the last `.layer` is the outermost: request id + access log
+    // → widget CORS → app CORS → security headers → gzip → metrics →
+    // panic catcher → routes.
+    let hsts = boot_checks::is_strict_env(&state.config.app_env);
+    let cors = http_layers::cors_layer(&state.config.cors_allow_origins);
     router
         .fallback(routes_lift::not_found)
         .method_not_allowed_fallback(routes_lift::method_not_allowed)
+        .layer(http_layers::catch_panic_layer())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             routes_lift::metrics_middleware,
         ))
+        .layer(http_layers::compression_layer())
+        .layer(middleware::from_fn_with_state(
+            hsts,
+            http_layers::security_headers,
+        ))
+        .layer(tower::util::option_layer(cors))
+        .layer(middleware::from_fn(http_layers::widget_cors))
+        .layer(middleware::from_fn(http_layers::request_id_and_access_log))
         .with_state(state)
 }
 
@@ -2019,7 +2232,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 /// DB failure → 503 `not_ready`; DB ok → 200 `ready`.
 async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
     let db_ok = probe_db(state.config.database_url.as_deref()).await;
-    let redis_status = probe_redis(&state.config.redis_url).await;
+    let redis_status = probe_redis(&state.limiter).await;
     if !db_ok {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2099,20 +2312,14 @@ fn normalize_sqlite_url(url: &str) -> String {
     url.replace("sqlite+aiosqlite://", "sqlite://")
 }
 
-/// PING Redis under a 2-second timeout. Returns `"ok"` or `"unavailable"`.
-async fn probe_redis(redis_url: &str) -> &'static str {
-    let check = async {
-        let client = redis::Client::open(redis_url).ok()?;
-        let mut conn = client.get_multiplexed_async_connection().await.ok()?;
-        let pong: String = redis::cmd("PING").query_async(&mut conn).await.ok()?;
-        if pong == "PONG" {
-            Some(())
-        } else {
-            None
-        }
-    };
-    match tokio::time::timeout(Duration::from_secs(2), check).await {
-        Ok(Some(())) => "ok",
-        _ => "unavailable",
+/// PING Redis under a 2-second timeout through the rate limiter's
+/// pooled connection (one multiplexed connection per process, instead
+/// of a new TCP connection per `/ready` probe). Returns `"ok"` or
+/// `"unavailable"`.
+async fn probe_redis(limiter: &RateLimiter) -> &'static str {
+    if limiter.ping(Duration::from_secs(2)).await {
+        "ok"
+    } else {
+        "unavailable"
     }
 }

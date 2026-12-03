@@ -735,9 +735,38 @@ fn validate_cover(filename: Option<&str>, content: &[u8]) -> ApiResult<(String, 
     ))
 }
 
+/// `service._enqueue_media_job` — `job_name(str(item_id))` on the
+/// `media` queue via the ARQ bridge (ADR-188); `false` when the bridge
+/// is off or Redis fails (status stays `pending`, as in Python).
+pub(crate) async fn enqueue_media_job(state: &AppState, job: &str, item_id: Uuid) -> bool {
+    crate::jobs::enqueue(
+        state,
+        "media",
+        job,
+        &[crate::jobs::ArqArg::Str(item_id.to_string())],
+        &[],
+    )
+    .await
+    .is_some()
+}
+
+/// `service._maybe_enqueue_pipeline` after the item is stored:
+/// `transcribe_media` for audio/video, `ocr_pdf` for a PDF.
+async fn maybe_enqueue_pipeline(state: &AppState, kind: &str, item_id: Uuid) {
+    match kind {
+        "audio" | "video" | "video_360" => {
+            enqueue_media_job(state, "transcribe_media", item_id).await;
+        }
+        "pdf" => {
+            enqueue_media_job(state, "ocr_pdf", item_id).await;
+        }
+        _ => {}
+    }
+}
+
 /// `service._auto_pipeline_enabled` — `media.auto_pipeline`, default
-/// true. The enqueue itself is a no-op (no ARQ in Rust); statuses go
-/// `pending` exactly as Python with an offline worker.
+/// true. Statuses go `pending`; the enqueue runs through the ARQ
+/// bridge after the row is stored (`maybe_enqueue_pipeline`).
 async fn auto_pipeline_enabled(db: &Db, config: &crate::Config) -> ApiResult<bool> {
     let Some(raw) = get_setting(db, config, "media.auto_pipeline").await? else {
         return Ok(true);
@@ -2029,8 +2058,8 @@ async fn create_upload_item(
     }
     // The media pipeline (transcribe/OCR) is a Python worker: with the
     // auto-pipeline flag on, statuses go `pending` (they already are)
-    // and the enqueue is a no-op returning false.
-    let _ = auto_pipeline_enabled(db, &state.config).await?;
+    // and the job is enqueued once the row exists (ADR-188).
+    let pipeline = auto_pipeline_enabled(db, &state.config).await?;
 
     let now = utc_now();
     let size = content.len() as i32;
@@ -2061,6 +2090,9 @@ async fn create_upload_item(
     item.file_size_bytes = Some(size);
     item.mime_type = Some(mime.clone());
     item.insert(db).await?;
+    if pipeline {
+        maybe_enqueue_pipeline(state, &item.kind, item.id).await;
+    }
 
     emit_event(
         db,
@@ -2752,6 +2784,7 @@ async fn update_item_inner(
 
     archive_version(db, item, Some(actor.user.id), patch.note.clone().flatten()).await?;
 
+    let mut pipeline = false;
     if let Some((content, filename)) = new_content {
         let (ext, mime) = validate_upload(&item.kind, filename.as_deref(), &content)?;
         let media_key = format!("library/{}/{}{}", item.kind, Uuid::new_v4().simple(), ext);
@@ -2767,7 +2800,7 @@ async fn update_item_inner(
         item.ocr_status = "pending".to_string();
         item.processing_error = None;
         item.ai_indexed = false;
-        let _ = auto_pipeline_enabled(db, &state.config).await?;
+        pipeline = auto_pipeline_enabled(db, &state.config).await?;
     }
 
     if let Some(Some(v)) = &patch.title {
@@ -2810,6 +2843,9 @@ async fn update_item_inner(
     item.version = item.version.saturating_add(1);
     item.updated_at = utc_now();
     item.save(db).await?;
+    if pipeline {
+        maybe_enqueue_pipeline(state, &item.kind, item.id).await;
+    }
 
     emit_event(
         db,
@@ -2893,6 +2929,130 @@ pub async fn admin_delete(
     Ok(Json(
         item_out_with_urls(&state, &item, Some(&ctx), privileged).await?,
     ))
+}
+
+/// `DELETE /api/v1/admin/library/items/{item_id}/permanent` — permanent
+/// (physical) delete, only from `archived` (else 409
+/// `item_not_archived`). Mirrors `library/service.py::purge_item`
+/// (original PR #196, ADR-180): versions and AI chunks are deleted,
+/// `religious_places.video_360_id` is nulled, the row is deleted (FK
+/// `ON DELETE CASCADE` tables — playlist membership, user progress and
+/// saves, subtitles, children-section links — are cleared by
+/// Postgres), then the storage objects are removed best-effort, except
+/// a key another item or a playlist cover still points at. The answer
+/// is the item as it was, like the archive route.
+pub async fn purge_item(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: ConnectInfo<std::net::SocketAddr>,
+    Path(item_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let item_id = parse_path_uuid(&item_id, "item_id")?;
+    let ctx = admin_ctx(&state, &headers).await?;
+    let db = state.db_or_500()?;
+    let item = get_item_or_404(db, item_id).await?;
+    if item.workflow_status != ARCHIVED {
+        return Err(ApiError::with_details(
+            StatusCode::CONFLICT,
+            "item_not_archived",
+            "حذف دائمی فقط برای آیتم بایگانی‌شده ممکن است؛ اول آیتم را بایگانی کنید",
+            json!({"workflow_status": item.workflow_status}),
+        ));
+    }
+    let (ip, ua) = client_ip_ua(&headers, peer, &state);
+    let privileged = is_privileged(db, Some(&ctx)).await?;
+    let out = item_out_with_urls(&state, &item, Some(&ctx), privileged).await?;
+
+    let mut keys: Vec<String> = Vec::new();
+    for k in [item.media_key.as_deref(), item.cover_media_key.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if !k.is_empty() && !keys.iter().any(|x| x == k) {
+            keys.push(k.to_string());
+        }
+    }
+    if !keys.is_empty() {
+        let mut shared: Vec<String> = Vec::new();
+        let rows = db
+            .fetch_all(
+                "SELECT media_key, cover_media_key FROM library_items WHERE id != ?",
+                &[item_id.into_arg()],
+            )
+            .await?;
+        for r in &rows {
+            let mk: Option<String> = r.try_get("media_key")?;
+            let ck: Option<String> = r.try_get("cover_media_key")?;
+            shared.extend(mk.into_iter().chain(ck).filter(|k| !k.is_empty()));
+        }
+        let covers = db
+            .fetch_all(
+                "SELECT cover_media_key FROM video_playlists WHERE cover_media_key IS NOT NULL",
+                &[],
+            )
+            .await?;
+        for r in &covers {
+            let ck: Option<String> = r.try_get("cover_media_key")?;
+            shared.extend(ck.into_iter().filter(|k| !k.is_empty()));
+        }
+        keys.retain(|k| !shared.contains(k));
+    }
+
+    db.execute(
+        "DELETE FROM library_item_versions WHERE item_id = ?",
+        &[item_id.into_arg()],
+    )
+    .await?;
+    db.execute(
+        "DELETE FROM fiqh_knowledge_chunks WHERE source_library_item_ref = ?",
+        &[item_id.to_string().into_arg()],
+    )
+    .await?;
+    db.execute(
+        "UPDATE religious_places SET video_360_id = NULL WHERE video_360_id = ?",
+        &[item_id.into_arg()],
+    )
+    .await?;
+    db.execute(
+        "DELETE FROM library_items WHERE id = ?",
+        &[item_id.into_arg()],
+    )
+    .await?;
+    emit_event(
+        db,
+        "library_item",
+        &item_id.to_string(),
+        "library.item.purged",
+        json!({"kind": item.kind, "version": item.version}),
+    )
+    .await?;
+    log_audit(
+        db,
+        Some(ctx.user.id),
+        "admin",
+        "library.item.purge",
+        "library_item",
+        Some(&item_id.to_string()),
+        Some(json!({
+            "workflow_status": ARCHIVED,
+            "kind": item.kind,
+            "title": item.title,
+            "version": item.version,
+        })),
+        Some(json!({"purged": true})),
+        ip.as_deref(),
+        ua.as_deref(),
+    )
+    .await?;
+    for key in &keys {
+        if crate::storage::delete_object(&state.config, key)
+            .await
+            .is_err()
+        {
+            tracing::debug!("purge: delete_object skipped for {key}");
+        }
+    }
+    Ok(Json(out))
 }
 
 /// `GET /api/v1/admin/library/items/{item_id}/versions` — archived
@@ -3474,9 +3634,9 @@ pub async fn import_item(
 }
 
 /// `POST /api/v1/admin/library/items/{item_id}/reprocess` — re-queue
-/// STT/OCR on the media queue. The worker is a Python sidecar, so the
-/// enqueue honestly reports `enqueued: false` and the status stays
-/// `pending` until the worker runs.
+/// STT/OCR on the media queue (ARQ bridge, ADR-188). With the bridge
+/// off or Redis down the audit honestly records `enqueued: false` and
+/// the status stays `pending` until a worker runs.
 pub async fn reprocess_item(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3512,6 +3672,12 @@ pub async fn reprocess_item(
     }
     item.updated_at = utc_now();
     item.save(db).await?;
+    let job_name = if job == "transcribe" {
+        "transcribe_media"
+    } else {
+        "ocr_pdf"
+    };
+    let enqueued = enqueue_media_job(&state, job_name, item.id).await;
     let (ip, ua) = client_ip_ua(&headers, peer, &state);
     log_audit(
         db,
@@ -3521,7 +3687,7 @@ pub async fn reprocess_item(
         "library_item",
         Some(&item.id.to_string()),
         None,
-        Some(json!({ "job": job, "enqueued": false })),
+        Some(json!({ "job": job, "enqueued": enqueued })),
         ip.as_deref(),
         ua.as_deref(),
     )

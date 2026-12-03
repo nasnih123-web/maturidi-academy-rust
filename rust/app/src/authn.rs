@@ -70,7 +70,12 @@ pub fn user_from_row(row: &DynRow) -> Result<UserRow, ApiError> {
         password_hash: row.try_get("password_hash")?,
         locale: row.try_get("locale")?,
         avatar_media_id: row.try_get("avatar_media_id")?,
-        date_of_birth: row.try_get("date_of_birth")?,
+        // `users.date_of_birth` is DATE in the Alembic schema (and in
+        // TEST_SCHEMA since ADR-186): decode as a date, expose the same
+        // ISO `YYYY-MM-DD` string the API always returned.
+        date_of_birth: row
+            .try_get::<Option<chrono::NaiveDate>, _>("date_of_birth")?
+            .map(|d| d.format("%Y-%m-%d").to_string()),
         gender: row.try_get("gender")?,
         country_code: row.try_get("country_code")?,
         is_active: row.try_get("is_active")?,
@@ -310,25 +315,15 @@ pub async fn roles_permissions_for(
     Ok(result)
 }
 
-/// `get_client_ip` — `X-Forwarded-For` is trusted only when the direct
-/// peer is in `trusted_proxies`; otherwise the peer address is the IP.
+/// `get_client_ip` — the one client-IP helper every module uses.
+/// `X-Forwarded-For` is honoured only through the configured trusted
+/// proxies (CIDRs or a hop count) and is walked right to left, so a
+/// client-sent left entry can never pick its own rate-limit bucket.
+/// See `net.rs`.
 pub fn client_ip(
     headers: &HeaderMap,
     peer: Option<std::net::SocketAddr>,
-    trusted: &[String],
+    trusted: &crate::net::TrustedProxies,
 ) -> Option<String> {
-    let peer_ip = peer.map(|p| p.ip().to_string());
-    if let (Some(peer_ip), Some(xff)) = (
-        &peer_ip,
-        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
-    ) {
-        if trusted.iter().any(|t| t == peer_ip) {
-            if let Some(first) = xff.split(',').next().map(str::trim) {
-                if first.parse::<std::net::IpAddr>().is_ok() {
-                    return Some(first.to_string());
-                }
-            }
-        }
-    }
-    peer_ip
+    crate::net::client_ip(headers, peer, trusted)
 }

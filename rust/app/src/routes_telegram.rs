@@ -46,6 +46,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::jobs::ArqArg;
 use crate::{
     audit::{emit_event, log_audit},
     authn::{authenticate, client_ip, require_permission},
@@ -646,12 +647,27 @@ pub async fn connect_disconnect(
     ))
 }
 
+// --- ARQ bridge ----------------------------------------------------------------
+
+/// `_enqueue_telegram_job("telegram_publish_message", published_id=...)`.
+async fn enqueue_publish(state: &AppState, id: Uuid) -> bool {
+    crate::jobs::enqueue(
+        state,
+        "telegram",
+        "telegram_publish_message",
+        &[],
+        &[("published_id", ArqArg::Str(id.to_string()))],
+    )
+    .await
+    .is_some()
+}
+
 // --- import ------------------------------------------------------------------
 
 /// `POST /api/v1/telegram/import` (202) — the channel archive import
-/// runs in the ARQ `telegram` queue; there is no ARQ client in the
-/// Rust binary, so `enqueued` is honestly `false` (the Redis-down
-/// path Python itself takes).
+/// runs in the ARQ `telegram` queue, enqueued through the ARQ bridge
+/// (ADR-188); with the bridge off or Redis down `enqueued` is honestly
+/// `false` (the Redis-down path Python itself takes).
 pub async fn import_channel(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -677,6 +693,19 @@ pub async fn import_channel(
             "حساب تلگرام متصل نیست؛ اول از /connect وارد شوید",
         ));
     }
+    let enqueued = crate::jobs::enqueue(
+        &state,
+        "telegram",
+        "telegram_import_channel",
+        &[],
+        &[
+            ("channel", ArqArg::Str(channel.clone())),
+            ("limit", ArqArg::Int(limit)),
+            ("actor_id", ArqArg::Str(ctx.user.id.to_string())),
+        ],
+    )
+    .await
+    .is_some();
     let (ip, ua) = audit_ip_ua(&state, &headers, peer.0);
     log_audit(
         db,
@@ -686,14 +715,14 @@ pub async fn import_channel(
         "telegram_import",
         Some(&channel),
         None,
-        Some(json!({"channel": channel, "limit": limit, "enqueued": false})),
+        Some(json!({"channel": channel, "limit": limit, "enqueued": enqueued})),
         ip.as_deref(),
         ua.as_deref(),
     )
     .await?;
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({ "enqueued": false, "channel": channel, "limit": limit })),
+        Json(json!({ "enqueued": enqueued, "channel": channel, "limit": limit })),
     ))
 }
 
@@ -1228,12 +1257,15 @@ pub async fn request_publish(
             ua.as_deref(),
         )
         .await?;
-        // No ARQ worker: the row stays pending with an honest error.
-        db.execute(
-            "UPDATE telegram_published SET error = 'worker unavailable — retry later' WHERE id = ?",
-            &[(id).into_arg()],
-        )
-        .await?;
+        // `telegram_publish_message(published_id=...)` via the ARQ
+        // bridge (ADR-188); not enqueued -> pending with an honest error.
+        if !enqueue_publish(&state, id).await {
+            db.execute(
+                "UPDATE telegram_published SET error = 'worker unavailable — retry later' WHERE id = ?",
+                &[(id).into_arg()],
+            )
+            .await?;
+        }
         let row = fetch_published(db, id)
             .await?
             .ok_or_else(ApiError::internal)?;
@@ -1415,11 +1447,13 @@ pub async fn retry_publish(
         ua.as_deref(),
     )
     .await?;
-    db.execute(
-        "UPDATE telegram_published SET error = 'worker unavailable — retry later' WHERE id = ?",
-        &[(id).into_arg()],
-    )
-    .await?;
+    if !enqueue_publish(&state, id).await {
+        db.execute(
+            "UPDATE telegram_published SET error = 'worker unavailable — retry later' WHERE id = ?",
+            &[(id).into_arg()],
+        )
+        .await?;
+    }
     let row = fetch_published(db, id)
         .await?
         .ok_or_else(ApiError::internal)?;

@@ -1,0 +1,51 @@
+{
+  "case": "port-01 children videos (original PR #205, ADR-182)",
+  "description": "CRM links library video items to a surah; the public list applies the library visibility rules. Non-video item -> 422 item_not_video; a second link -> 409 video_already_linked; reorder needs exactly the current set (else 422 order_mismatch); unlink twice -> 404 video_not_linked. Unknown surah -> 404 surah_not_found.",
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/api/v1/admin/quran/children/surahs/1/videos",
+      "auth": "platform.settings",
+      "body": {
+        "item_id": "<video item uuid>",
+        "position": 0
+      },
+      "expected_status": 200,
+      "expected": {
+        "item_id": "<video item uuid>",
+        "source": "youtube|aparat|direct|upload"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/quran/children/surahs/1/videos",
+      "auth": "optional",
+      "expected_status": 200,
+      "expected": "array of video_out ordered by position"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/admin/quran/children/surahs/1/videos/order",
+      "auth": "platform.settings",
+      "body": {
+        "item_ids": [
+          "<b>",
+          "<a>"
+        ]
+      },
+      "expected_status": 200,
+      "expected": {
+        "ok": true
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/admin/quran/children/surahs/1/videos/{item_id}",
+      "auth": "platform.settings",
+      "expected_status": 200,
+      "expected": {
+        "ok": true
+      }
+    }
+  ]
+}

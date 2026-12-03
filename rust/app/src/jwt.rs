@@ -84,3 +84,137 @@ pub fn decode_access_token(jwt_secret: &str, token: &str) -> Result<AccessClaims
     }
     Ok(data.claims)
 }
+
+#[cfg(test)]
+mod tests {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    use super::*;
+
+    const SECRET: &str = "jwt-unit-test-secret-0123456789abcdef";
+
+    fn claims(exp_offset_s: i64, typ: &str) -> AccessClaims {
+        let now = chrono::Utc::now().timestamp();
+        AccessClaims {
+            sub: uuid::Uuid::new_v4().to_string(),
+            typ: typ.to_string(),
+            scope: SCOPE_FULL.to_string(),
+            iat: now,
+            exp: now + exp_offset_s,
+            jti: token_hex(8),
+            sid: None,
+        }
+    }
+
+    fn sign(alg: jsonwebtoken::Algorithm, claims: &AccessClaims, secret: &str) -> String {
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(alg),
+            claims,
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .expect("encode")
+    }
+
+    fn code_of(result: Result<AccessClaims, ApiError>) -> &'static str {
+        match result {
+            Ok(_) => "<accepted>",
+            Err(err) => {
+                assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+                err.code
+            }
+        }
+    }
+
+    #[test]
+    fn round_trip_accepts_a_fresh_token() {
+        let sid = uuid::Uuid::new_v4();
+        let token = create_access_token(SECRET, "user-1", Some(sid), SCOPE_FULL, 15).unwrap();
+        let decoded = decode_access_token(SECRET, &token).expect("valid token");
+        assert_eq!(decoded.sub, "user-1");
+        assert_eq!(decoded.typ, "access");
+        assert_eq!(decoded.session_id(), Some(sid));
+    }
+
+    #[test]
+    fn expired_token_is_token_expired() {
+        // Well past the crate's default 60 s leeway.
+        let token = sign(
+            jsonwebtoken::Algorithm::HS256,
+            &claims(-3600, "access"),
+            SECRET,
+        );
+        assert_eq!(
+            code_of(decode_access_token(SECRET, &token)),
+            "token_expired"
+        );
+    }
+
+    #[test]
+    fn alg_none_is_rejected() {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims(600, "access")).unwrap());
+        for token in [
+            format!("{header}.{payload}."),
+            format!("{header}.{payload}"),
+        ] {
+            assert_eq!(
+                code_of(decode_access_token(SECRET, &token)),
+                "invalid_token",
+                "{token}"
+            );
+        }
+        // Same with the signature of a real HS256 token glued on.
+        let real = sign(
+            jsonwebtoken::Algorithm::HS256,
+            &claims(600, "access"),
+            SECRET,
+        );
+        let sig = real.rsplit('.').next().unwrap();
+        let forged = format!("{header}.{payload}.{sig}");
+        assert_eq!(
+            code_of(decode_access_token(SECRET, &forged)),
+            "invalid_token"
+        );
+    }
+
+    #[test]
+    fn wrong_algorithm_is_rejected() {
+        for alg in [
+            jsonwebtoken::Algorithm::HS384,
+            jsonwebtoken::Algorithm::HS512,
+        ] {
+            let token = sign(alg, &claims(600, "access"), SECRET);
+            assert_eq!(
+                code_of(decode_access_token(SECRET, &token)),
+                "invalid_token",
+                "{alg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrong_secret_and_wrong_type_are_rejected() {
+        let token = sign(
+            jsonwebtoken::Algorithm::HS256,
+            &claims(600, "access"),
+            "another-secret-0123456789abcdef0123",
+        );
+        assert_eq!(
+            code_of(decode_access_token(SECRET, &token)),
+            "invalid_token"
+        );
+        let refresh = sign(
+            jsonwebtoken::Algorithm::HS256,
+            &claims(600, "refresh"),
+            SECRET,
+        );
+        assert_eq!(
+            code_of(decode_access_token(SECRET, &refresh)),
+            "invalid_token"
+        );
+        assert_eq!(
+            code_of(decode_access_token(SECRET, "not.a.jwt")),
+            "invalid_token"
+        );
+    }
+}

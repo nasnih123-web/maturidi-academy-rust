@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::ratelimit::{bound_window_map, MEM_MAX_KEYS, MEM_SWEEP_AT};
 use crate::{
     audit::{emit_event, log_audit},
     authn::{authenticate, client_ip, require_permission, AuthCtx},
@@ -102,7 +103,9 @@ fn pages_of(total: i64, per_page: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Quota (`fatwa/service.py::check_quota`) — in-process sliding windows.
+// Quota (`fatwa/service.py::check_quota`) — in-process sliding windows,
+// bounded like the rate limiter's memory map (see `bound_window_map`):
+// anonymous callers are keyed by IP, so the maps must not grow forever.
 // ---------------------------------------------------------------------------
 
 static QUOTA_MINUTE: std::sync::LazyLock<Mutex<HashMap<String, VecDeque<Instant>>>> =
@@ -157,7 +160,20 @@ pub(crate) async fn check_quota(
     let rpm = ai_int_setting(state, "ai.rate_per_minute", 5).await;
     {
         let mut map = QUOTA_MINUTE.lock().expect("quota minute lock");
-        let dq = map.entry(format!("rpm:{endpoint}:{key}")).or_default();
+        let map_key = format!("rpm:{endpoint}:{key}");
+        if !map.contains_key(&map_key) {
+            bound_window_map(
+                &mut *map,
+                MEM_SWEEP_AT,
+                MEM_MAX_KEYS,
+                |dq| {
+                    prune(dq, Duration::from_secs(60));
+                    !dq.is_empty()
+                },
+                |dq| dq.back().copied(),
+            );
+        }
+        let dq = map.entry(map_key).or_default();
         prune(dq, Duration::from_secs(60));
         if dq.len() as i64 >= rpm {
             return Err(ApiError::with_details(
@@ -205,7 +221,20 @@ pub(crate) async fn check_quota(
         }
     } else {
         let mut map = QUOTA_DAILY.lock().expect("quota daily lock");
-        let dq = map.entry(format!("daily:{endpoint}:{key}")).or_default();
+        let map_key = format!("daily:{endpoint}:{key}");
+        if !map.contains_key(&map_key) {
+            bound_window_map(
+                &mut *map,
+                MEM_SWEEP_AT,
+                MEM_MAX_KEYS,
+                |dq| {
+                    prune(dq, Duration::from_secs(86400));
+                    !dq.is_empty()
+                },
+                |dq| dq.back().copied(),
+            );
+        }
+        let dq = map.entry(map_key).or_default();
         prune(dq, Duration::from_secs(86400));
         if dq.len() as i64 >= quota {
             return Err(ApiError::with_details(
@@ -1247,9 +1276,10 @@ pub async fn admin_chunk_set_status(
 // ---------------------------------------------------------------------------
 
 /// `POST /api/v1/admin/fatwa/ingest` — `knowledge.manage`, 202.
-/// `enqueued=false` always in Wave 3 (no ARQ enqueue from Rust; the
-/// run stays `queued` — a legitimate Python code path when Redis is
-/// down).
+/// With `JOB_BRIDGE=arq` (ADR-188) the run is enqueued as
+/// `ingest_knowledge_run(run_id)` on the `ai` queue; otherwise, or
+/// when Redis fails, `enqueued=false` and the run stays `queued` — the
+/// Python code path when Redis is down.
 pub async fn admin_ingest_trigger(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1286,23 +1316,54 @@ pub async fn admin_ingest_trigger(
         &[
             run_id.into_arg(),
             source_type.clone().into_arg(),
-            stats.into_arg(),
+            stats.clone().into_arg(),
             utc_now().into_arg(),
         ],
     )
     .await?;
+    let enqueued = enqueue_ingestion_run(&state, db, run_id, stats).await?;
     emit_event(
         db,
         "ingestion_run",
         &run_id.to_string(),
         "ingestion.run_triggered",
-        json!({ "source_type": source_type, "enqueued": false }),
+        json!({ "source_type": source_type, "enqueued": enqueued }),
     )
     .await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "run_id": run_id.to_string(), "status": "queued" })),
     ))
+}
+
+/// `service.trigger_ingestion`'s enqueue step: `ingest_knowledge_run`
+/// on the `ai` queue (ADR-188), then `stats.enqueued` = the outcome.
+/// The stats rewrite only touches a run that is still `queued`, so a
+/// worker that already picked the run up is never overwritten.
+pub(crate) async fn enqueue_ingestion_run(
+    state: &AppState,
+    db: &crate::db::Db,
+    run_id: Uuid,
+    mut stats: Value,
+) -> ApiResult<bool> {
+    let enqueued = crate::jobs::enqueue(
+        state,
+        "ai",
+        "ingest_knowledge_run",
+        &[crate::jobs::ArqArg::Str(run_id.to_string())],
+        &[],
+    )
+    .await
+    .is_some();
+    if enqueued {
+        stats["enqueued"] = Value::Bool(true);
+        db.execute(
+            "UPDATE ingestion_runs SET stats = ? WHERE id = ? AND status = 'queued'",
+            &[stats.into_arg(), run_id.into_arg()],
+        )
+        .await?;
+    }
+    Ok(enqueued)
 }
 
 /// `GET /api/v1/admin/fatwa/ingest/{run_id}` — `knowledge.manage`.

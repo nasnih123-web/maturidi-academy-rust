@@ -4,3 +4,6 @@ rust/app/target
 .env
 .DS_Store
 *.swp
+__pycache__/
+.env.compose
+original/

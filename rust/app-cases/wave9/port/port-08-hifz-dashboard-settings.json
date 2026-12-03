@@ -1,0 +1,32 @@
+{
+  "case": "port-08 hifz dashboard + settings fields (original PR #195/#197)",
+  "description": "GET /quran/hifz/dashboard adds today_counts {correct, close, wrong, skipped} (UTC day, basmala not counted) and juz_progress (30 rows: juz, start_surah, start_ayah, total_ayahs, clean_ayahs). GET /quran/hifz/settings adds green_threshold / amber_threshold (null = not calibrated).",
+  "steps": [
+    {
+      "method": "GET",
+      "path": "/api/v1/quran/hifz/settings",
+      "auth": "user",
+      "expected_status": 200,
+      "expected": {
+        "green_threshold": null,
+        "amber_threshold": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/quran/hifz/dashboard",
+      "auth": "user",
+      "expected_status": 200,
+      "expected": {
+        "today_counts": {
+          "correct": 2,
+          "close": 1,
+          "wrong": 1,
+          "skipped": 0
+        },
+        "juz_progress_len": 30,
+        "juz1_total_ayahs": 148
+      }
+    }
+  ]
+}
