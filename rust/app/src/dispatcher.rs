@@ -101,10 +101,9 @@ impl Bus {
         match self {
             Bus::Redis(conn) => {
                 let mut conn = conn.clone();
-                let fut = redis::cmd("PUBLISH")
-                    .arg(BUS_CHANNEL)
-                    .arg(message.as_bytes())
-                    .query_async::<i64>(&mut conn);
+                let mut cmd = redis::cmd("PUBLISH");
+                cmd.arg(BUS_CHANNEL).arg(message.as_bytes());
+                let fut = cmd.query_async::<i64>(&mut conn);
                 match tokio::time::timeout(PUBLISH_TIMEOUT, fut).await {
                     Ok(Ok(_)) => Ok(()),
                     Ok(Err(e)) => Err(format!("{e}")),

@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
+use chrono::{NaiveDateTime, Timelike, Utc};
 use redis::aio::ConnectionManager;
 use serde_json::Value;
 use tokio::sync::Semaphore;
@@ -131,12 +131,6 @@ fn micro(dt: &NaiveDateTime) -> i64 {
     (dt.nanosecond() / 1000) as i64
 }
 
-fn first_of_month(y: i32, m: u32) -> NaiveDateTime {
-    NaiveDate::from_ymd_opt(y, m, 1)
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .unwrap_or_default()
-}
-
 /// `_get_next_dt(dt, options)` for options month=day=weekday=None,
 /// hour/minute as given, second=0, microsecond=123456.
 fn get_next_dt(dt: NaiveDateTime, spec: &CronSpec) -> Option<NaiveDateTime> {
@@ -163,7 +157,6 @@ fn get_next_dt(dt: NaiveDateTime, spec: &CronSpec) -> Option<NaiveDateTime> {
     if micro(&dt) != CRON_MICROSECOND {
         return Some(dt + us(CRON_MICROSECOND - micro(&dt)));
     }
-    let _ = first_of_month; // month/day/weekday options are unused by the registered crons
     None
 }
 
@@ -596,13 +589,13 @@ impl JobRunner {
         };
         let empty = Pv::Tuple(Vec::new());
         let empty_k = Pv::Dict(Vec::new());
-        let fail = |this: &Self, function: &str, args: &Pv, kwargs: &Pv, et: i64, exc: Pv, start: i64| {
+        let fail = |this: &Self, jt: i64, function: &str, args: &Pv, kwargs: &Pv, et: i64, exc: Pv, start: i64| {
             this.counters.failed.fetch_add(1, Ordering::Relaxed);
-            serialize_result(function, args, kwargs, job_try, et, false, exc, start, timestamp_ms(), this.spec.name, job_id)
+            serialize_result(function, args, kwargs, jt, et, false, exc, start, timestamp_ms(), this.spec.name, job_id)
         };
         let Some(raw) = raw else {
             tracing::warn!("job {job_id} expired");
-            let data = fail(&self, "<unknown>", &empty, &empty_k, 0, arq_exc("JobExecutionFailed", "job expired"), start_ms);
+            let data = fail(&self, job_try, "<unknown>", &empty, &empty_k, 0, arq_exc("JobExecutionFailed", "job expired"), start_ms);
             return self.finish_failed_job(job_id, data).await;
         };
         let parsed = pickle::loads(&raw).ok().and_then(|d| {
@@ -617,6 +610,7 @@ impl JobRunner {
             tracing::error!("deserializing job {job_id} failed");
             let data = fail(
                 &self,
+                job_try,
                 "<unknown>",
                 &empty,
                 &empty_k,
@@ -630,6 +624,7 @@ impl JobRunner {
             tracing::warn!("job {job_id}, function '{function}' not found");
             let data = fail(
                 &self,
+                job_try,
                 &function,
                 &args,
                 &kwargs,
@@ -661,6 +656,7 @@ impl JobRunner {
             );
             let data = fail(
                 &self,
+                job_try,
                 &function,
                 &args,
                 &kwargs,
