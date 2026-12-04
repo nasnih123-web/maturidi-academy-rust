@@ -16,7 +16,7 @@
 //! native (ADR-133).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
@@ -33,7 +33,6 @@ use axum::{
     Router,
 };
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
 
 mod adhan;
 pub mod arq_worker;
@@ -103,6 +102,7 @@ mod subtitles;
 mod sync;
 mod totp;
 mod upload_scan;
+pub mod usage_counter;
 mod validate;
 mod video_links;
 mod voice_intents;
@@ -513,7 +513,7 @@ pub struct AppState {
     /// `build_router` (empty until then).
     pub openapi_json: Arc<String>,
     settings_version: Arc<AtomicU64>,
-    api_key_usage: Arc<Mutex<HashMap<String, i64>>>,
+    api_key_usage: Arc<usage_counter::UsageCounter>,
 }
 
 impl AppState {
@@ -552,6 +552,7 @@ impl AppState {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let limiter = Arc::new(RateLimiter::new(config.redis_url.clone()));
+        let redis_url_for_usage = config.redis_url.clone();
         Self {
             config,
             client,
@@ -562,7 +563,7 @@ impl AppState {
             ws_hub: Arc::new(routes_lift::WsHub::new()),
             openapi_json: Arc::new(String::new()),
             settings_version: Arc::new(AtomicU64::new(0)),
-            api_key_usage: Arc::new(Mutex::new(HashMap::new())),
+            api_key_usage: Arc::new(usage_counter::UsageCounter::new(redis_url_for_usage)),
         }
     }
 
@@ -582,21 +583,21 @@ impl AppState {
         self.settings_version.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Monthly API-key usage counter: `hit` returns the running total
-    /// for `(key_hash, period)`, seeded from the stored `used_this_month`
-    /// on first use in the period (mirrors `counter.hit`).
+    /// Monthly API-key usage counter (`counter.hit`): the live total for
+    /// `(key_hash, period)`, seeded from the stored `used_this_month` on
+    /// first use in the period. Redis-backed with the original's keys,
+    /// in-process fallback; persisted by the flush loop (ADR-190).
     pub async fn api_key_usage_hit(&self, key_hash: &str, period: &str, seed: i64) -> i64 {
-        let mut map = self.api_key_usage.lock().await;
-        let entry = map.entry(format!("{key_hash}:{period}")).or_insert(0);
-        *entry += 1;
-        seed + *entry
+        self.api_key_usage.hit(key_hash, period, seed).await
     }
 
     pub async fn api_key_usage_refund(&self, key_hash: &str, period: &str) {
-        let mut map = self.api_key_usage.lock().await;
-        if let Some(e) = map.get_mut(&format!("{key_hash}:{period}")) {
-            *e = (*e - 1).max(0);
-        }
+        self.api_key_usage.refund(key_hash, period).await
+    }
+
+    /// The shared usage counter (flush loop, tests).
+    pub fn usage_counter(&self) -> Arc<usage_counter::UsageCounter> {
+        self.api_key_usage.clone()
     }
 }
 
