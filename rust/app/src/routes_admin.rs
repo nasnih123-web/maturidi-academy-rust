@@ -52,7 +52,7 @@ use crate::{
     errors::{ApiError, ApiResult},
     mail::{send_email, send_sms},
     routes_users::missing_profile_fields,
-    settings::{encrypt_value, get_setting, get_typed_setting, stage_setting},
+    settings::{encrypt_value, get_setting, stage_setting},
     storage::{presigned_url, put_object, SIGNED_PURPOSE_AVATAR},
     upload_scan::{scan_upload, ScanAudit},
     validate::{parse_body, parse_datetime_str, parse_path_uuid, parse_query, query_int, req_dict},
@@ -3004,12 +3004,8 @@ pub async fn get_connections_status(
         Some(m) => Some(m),
         None => get_setting(db, &state.config, "ai.model").await?,
     };
-    let embedding_provider =
-        get_typed_setting(db, &state.config, "ai.embedding_provider", json!("hash"))
-            .await?
-            .as_str()
-            .unwrap_or("hash")
-            .to_string();
+    // `semantic_search_status(db)` (P5, ADR-193).
+    let embeddings = crate::embeddings::semantic_search_status(&state).await?;
     let tg_session = get_setting(db, &state.config, "telegram.session").await?;
     let tg_bot_token = get_setting(db, &state.config, "telegram.bot_token").await?;
     let tg_phone_masked = get_setting(db, &state.config, "telegram.phone_masked").await?;
@@ -3061,11 +3057,7 @@ pub async fn get_connections_status(
             "providers": providers,
             "model": ai_model,
         },
-        "embeddings": {
-            "provider": embedding_provider,
-            "semantic_enabled": false,
-            "reason": "hash_only_no_semantic_search",
-        },
+        "embeddings": embeddings,
         "sms": {
             "configured": !sms_key.is_empty(),
             "provider": if !sms_provider.is_empty() { Some(sms_provider) } else if !sms_key.is_empty() { Some("kavenegar".to_string()) } else { None },

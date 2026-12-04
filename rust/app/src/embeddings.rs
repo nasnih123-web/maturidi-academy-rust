@@ -1489,6 +1489,131 @@ pub async fn chunk_compatibility_report(state: &AppState) -> Result<Value, ApiEr
     }))
 }
 
+// ---------------------------------------------------------------------------
+// semantic_search_status (M-07 / FIX2-03 / FIX3-04)
+// ---------------------------------------------------------------------------
+
+/// `_semantic_search_status_base`.
+async fn semantic_status_base(state: &AppState) -> Result<Value, ApiError> {
+    let provider = resolve_provider_name(state).await?;
+    Ok(match provider.as_str() {
+        HASH_PROVIDER => json!({
+            "provider": "hash",
+            "semantic_enabled": false,
+            "reason": "semantic search disabled: hash provider is dev/test only",
+        }),
+        EXTERNAL_PROVIDER => {
+            let db = state.db_or_500()?;
+            let mut endpoint = get_setting(db, &state.config, "ai.embedding_endpoint")
+                .await?
+                .filter(|v| !v.is_empty());
+            if endpoint.is_none() {
+                endpoint = std::env::var("AI_EMBEDDING_ENDPOINT")
+                    .ok()
+                    .filter(|v| !v.is_empty());
+            }
+            if endpoint.is_none() {
+                json!({
+                    "provider": "external_api",
+                    "semantic_enabled": false,
+                    "reason": "semantic search disabled: ai.embedding_endpoint not configured",
+                })
+            } else {
+                json!({"provider": "external_api", "semantic_enabled": true, "reason": null})
+            }
+        }
+        LOCAL_PROVIDER => {
+            if local_model_files_present() {
+                json!({"provider": "local_model", "semantic_enabled": true, "reason": null})
+            } else {
+                // Python: "sentence-transformers not installed"; the Rust
+                // analogue is the model files missing from EMBEDDING_MODEL_DIR.
+                json!({
+                    "provider": "local_model",
+                    "semantic_enabled": false,
+                    "reason": "semantic search disabled: sentence-transformers not installed",
+                })
+            }
+        }
+        other => json!({
+            "provider": other,
+            "semantic_enabled": false,
+            "reason": format!("semantic search disabled: unknown provider {other}"),
+        }),
+    })
+}
+
+/// `chunk_provider_stats`.
+async fn chunk_provider_stats(db: &Db, provider_name: &str) -> Result<Value, ApiError> {
+    let count = |sql: &'static str, args: Vec<Arg>| async move {
+        let row = db.fetch_one(sql, &args).await?;
+        row.try_get::<i64, _>("n")
+    };
+    let total = count(
+        "SELECT COUNT(*) AS n FROM fiqh_knowledge_chunks WHERE embedding IS NOT NULL",
+        vec![],
+    )
+    .await?;
+    let without = count(
+        "SELECT COUNT(*) AS n FROM fiqh_knowledge_chunks WHERE embedding IS NOT NULL AND embedding_provider IS NULL",
+        vec![],
+    )
+    .await?;
+    let other = count(
+        "SELECT COUNT(*) AS n FROM fiqh_knowledge_chunks WHERE embedding IS NOT NULL AND embedding_provider IS NOT NULL AND embedding_provider != ?",
+        vec![provider_name.into_arg()],
+    )
+    .await?;
+    Ok(json!({
+        "chunks_total": total,
+        "chunks_without_provider": without,
+        "chunks_other_provider": other,
+        "reindex_recommended": (without + other) > 0,
+    }))
+}
+
+/// `semantic_search_status(db)` — the CRM connections dashboard and
+/// the startup log read it.
+pub async fn semantic_search_status(state: &AppState) -> Result<Value, ApiError> {
+    let mut status = semantic_status_base(state).await?;
+    let provider = status["provider"].as_str().unwrap_or("").to_string();
+    let db = state.db_or_500()?;
+    let stats = chunk_provider_stats(db, &provider).await?;
+    if let (Some(o), Some(extra)) = (status.as_object_mut(), stats.as_object()) {
+        for (k, v) in extra {
+            o.insert(k.clone(), v.clone());
+        }
+        o.insert(
+            "compatibility".into(),
+            chunk_compatibility_report(state).await?,
+        );
+    }
+    Ok(status)
+}
+
+/// `log_semantic_search_status`: enabled → info; disabled → info in
+/// dev, CRITICAL (error) elsewhere — never silent.
+pub async fn log_semantic_search_status(state: &AppState) {
+    match semantic_search_status(state).await {
+        Ok(status) => {
+            if status["semantic_enabled"].as_bool() == Some(true) {
+                tracing::info!(
+                    "semantic search: enabled (provider={})",
+                    status["provider"].as_str().unwrap_or("")
+                );
+            } else if state.config.app_env == "dev" {
+                tracing::info!(
+                    "semantic search: {}",
+                    status["reason"].as_str().unwrap_or("")
+                );
+            } else {
+                tracing::error!("CRITICAL {}", status["reason"].as_str().unwrap_or(""));
+            }
+        }
+        Err(_) => tracing::warn!("semantic search status unavailable (database)"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
