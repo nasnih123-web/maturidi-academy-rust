@@ -1411,13 +1411,16 @@ pub async fn pg_vec_presence(db: &Db) -> Result<Option<HashSet<Uuid>>, ApiError>
     Ok(Some(set))
 }
 
+/// (provider, model, projection, dim) of a chunk group.
+type IdentityKey = (Option<String>, Option<String>, Option<String>, usize);
+
 /// `chunk_compatibility_report`.
 pub async fn chunk_compatibility_report(state: &AppState) -> Result<Value, ApiError> {
     let current = current_identity(state).await?;
     let db = state.db_or_500()?;
     let vec_present = pg_vec_presence(db).await?;
     let mut groups: Vec<(Value, i64, bool, i64)> = Vec::new(); // (key, count, compatible, vec_missing)
-    let mut keys: Vec<(Option<String>, Option<String>, Option<String>, usize)> = Vec::new();
+    let mut keys: Vec<IdentityKey> = Vec::new();
     let mut total = 0i64;
     let mut compatible = 0i64;
     let mut vec_missing = 0i64;
@@ -1462,7 +1465,7 @@ pub async fn chunk_compatibility_report(state: &AppState) -> Result<Value, ApiEr
         }
     }
     // sorted(key=(compatible, -count)) — stable.
-    groups.sort_by(|a, b| (a.2, -a.1).cmp(&(b.2, -b.1)));
+    groups.sort_by_key(|g| (g.2, -g.1));
     let groups_json: Vec<Value> = groups
         .into_iter()
         .map(|(mut g, count, ok, missing)| {

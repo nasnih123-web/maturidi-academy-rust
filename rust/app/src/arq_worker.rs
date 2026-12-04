@@ -211,7 +211,7 @@ pub fn unpickle(data: &[u8]) -> Result<Value, String> {
                 let items = pop_mark(&mut stack, &mut marks)?;
                 stack.push(Value::Array(items));
             }
-            0x85 | 0x86 | 0x87 => {
+            0x85..=0x87 => {
                 let n = (op - 0x84) as usize;
                 if stack.len() < n {
                     return Err("pickle: tuple underflow".into());

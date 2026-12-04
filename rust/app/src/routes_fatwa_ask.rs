@@ -279,7 +279,7 @@ pub async fn ask_service(
     enum Outcome {
         NoSources,
         Unavailable,
-        Answered(llm::LlmResult, ClaudeProvider, PromptLayers),
+        Answered(Box<(llm::LlmResult, ClaudeProvider, PromptLayers)>),
     }
     let outcome = if chunks.is_empty() {
         Outcome::NoSources
@@ -309,7 +309,7 @@ pub async fn ask_service(
                         tracing::error!("fatwa ask: {e}");
                         ApiError::internal()
                     })?;
-                Outcome::Answered(result, provider, layers)
+                Outcome::Answered(Box::new((result, provider, layers)))
             }
         }
     };
@@ -397,7 +397,8 @@ pub async fn ask_service(
                 provider: None,
             })
         }
-        Outcome::Answered(result, provider, layers) => {
+        Outcome::Answered(boxed) => {
+            let (result, provider, layers) = *boxed;
             insert_message(
                 db,
                 session_id,

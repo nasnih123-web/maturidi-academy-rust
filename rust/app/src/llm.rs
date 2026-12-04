@@ -517,12 +517,8 @@ impl ClaudeProvider {
                             if let Some(line) = st.pending.pop_front() {
                                 match parse_sse_line(&line) {
                                     LineOutcome::Skip => continue,
-                                    LineOutcome::Done => {
-                                        st.done = true;
-                                        st.pending.clear();
-                                        st.body = None;
-                                        return None;
-                                    }
+                                    // `[DONE]`: stop reading (the state is dropped).
+                                    LineOutcome::Done => return None,
                                     LineOutcome::Token(t) => return Some((Ok(t), st)),
                                     LineOutcome::Error(m) => {
                                         st.done = true;
@@ -538,9 +534,7 @@ impl ClaudeProvider {
                             if st.done {
                                 return None;
                             }
-                            let Some(body) = st.body.as_mut() else {
-                                return None;
-                            };
+                            let body = st.body.as_mut()?;
                             match body.next().await {
                                 Some(Ok(chunk)) => {
                                     st.buf.extend_from_slice(&chunk);
