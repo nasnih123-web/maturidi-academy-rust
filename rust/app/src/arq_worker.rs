@@ -334,11 +334,19 @@ pub struct QueueWorker {
 
 impl QueueWorker {
     pub fn new(spec: QueueSpec, conn: ConnectionManager, ctx: JobCtx, leader: Arc<AtomicBool>) -> Self {
-        let functions: HashMap<&'static str, CronSpec> = cron_specs()
-            .into_iter()
-            .filter(|c| c.queue == spec.name)
-            .map(|c| (c.name, c))
-            .collect();
+        let crons = cron_specs().into_iter().filter(|c| c.queue == spec.name).collect();
+        Self::with_functions(spec, conn, ctx, leader, crons)
+    }
+
+    /// A worker with an explicit cron registry (tests use a unique queue).
+    pub fn with_functions(
+        spec: QueueSpec,
+        conn: ConnectionManager,
+        ctx: JobCtx,
+        leader: Arc<AtomicBool>,
+        crons: Vec<CronSpec>,
+    ) -> Self {
+        let functions: HashMap<&'static str, CronSpec> = crons.into_iter().map(|c| (c.name, c)).collect();
         let next_run = functions.keys().map(|k| (*k, None)).collect();
         tracing::info!(
             "Starting worker for {} functions: {}",

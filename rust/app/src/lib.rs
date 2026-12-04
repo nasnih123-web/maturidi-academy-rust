@@ -108,6 +108,7 @@ mod video_links;
 mod voice_intents;
 mod voice_tts;
 mod workflow;
+pub mod worker;
 
 pub use db::{
     init_test_schema, parse_pool_max, Arg, Db, IntoArg, Tx, DEFAULT_POOL_MAX, TEST_SCHEMA,

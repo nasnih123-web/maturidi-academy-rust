@@ -58,6 +58,11 @@ fn in_window(starts_at: Option<DateTime<Utc>>, ends_at: Option<DateTime<Utc>>, n
     !(starts_at.is_some_and(|s| s > now) || ends_at.is_some_and(|e| e < now))
 }
 
+/// `hijri_month_day(day)` — public for the cron tests.
+pub fn hijri_for(day: NaiveDate) -> (i32, i32) {
+    crate::hijri::hijri_month_day(day).unwrap_or((1, 1))
+}
+
 /// `run_islamic_calendar_cycle(db, today)`.
 pub async fn run_islamic_calendar_cycle(
     db: &Db,
