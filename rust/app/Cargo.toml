@@ -58,6 +58,12 @@ sha2 = "0.10"
 krilla = { version = "0.8", default-features = false, features = ["simple-text"] }
 rustybuzz = "0.20"
 unicode-bidi = "0.3"
+# P4 (ADR-192) — the MTProto user client for the connect flow and the
+# channel import (Telethon replacement). In-memory session only (no
+# sqlite storage feature); sessions persist as Telethon StringSessions.
+grammers-client = { version = "0.12", default-features = false }
+grammers-session = { version = "0.12", default-features = false }
+grammers-tl-types = "0.12"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

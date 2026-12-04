@@ -12,6 +12,13 @@ async fn main() {
         .init();
 
     let config = Config::from_env();
+    // `maturidi-api-rs worker <queue>` — the ARQ-compatible queue
+    // consumer (ADR-192); it replaces `python -m app.worker <queue>`.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("worker") {
+        let queue = args.get(2).cloned().unwrap_or_default();
+        std::process::exit(run_worker(config, &queue).await);
+    }
     // Secret boot guard (audit C-1): production/staging refuse to start
     // with missing, placeholder (CHANGE_ME), weak, short or reused
     // JWT / encryption / storage-signing secrets. Only setting names
@@ -61,4 +68,65 @@ async fn main() {
         eprintln!("server error: {err}");
         std::process::exit(1);
     }
+}
+
+/// Run one queue's worker until SIGTERM/SIGINT. Exit code 2 for an
+/// unknown queue or a queue with no Rust jobs registered.
+async fn run_worker(config: Config, queue: &str) -> i32 {
+    use maturidi_api_rs::arq_worker::{default_registry, QueueSettings, Worker};
+    let Some(settings) = QueueSettings::for_queue(queue) else {
+        eprintln!("unknown queue: {queue:?} (expected one of critical, ai, media, telegram, notifications, analytics)");
+        return 2;
+    };
+    let registry = default_registry();
+    if registry.functions(settings.name).is_empty() {
+        eprintln!("queue {queue:?} has no Rust jobs registered");
+        return 2;
+    }
+    // Same secret/storage guards as the API: jobs decrypt settings and
+    // write to storage.
+    let problems = maturidi_api_rs::boot_checks::validate_production_secrets(&config);
+    if !problems.is_empty() {
+        eprintln!(
+            "refusing to start: insecure secrets for APP_ENV={}:",
+            config.app_env
+        );
+        for p in &problems {
+            eprintln!("  - {p}");
+        }
+        return 1;
+    }
+    let storage_problems = maturidi_api_rs::storage::validate_storage_config(&config);
+    if !storage_problems.is_empty() {
+        eprintln!("storage configuration problems (production):");
+        for p in &storage_problems {
+            eprintln!("  - {p}");
+        }
+        return 1;
+    }
+    let state = AppState::new(config).await;
+    let worker = match Worker::new(state, settings, registry) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("worker: {e}");
+            return 1;
+        }
+    };
+    let shutdown = async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    };
+    worker.run(shutdown).await;
+    0
 }

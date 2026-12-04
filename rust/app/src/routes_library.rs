@@ -2007,6 +2007,106 @@ async fn create_upload_item(
     ip: Option<&str>,
     user_agent: Option<&str>,
 ) -> ApiResult<FullItem> {
+    create_upload_item_with(
+        state,
+        db,
+        meta,
+        content,
+        filename,
+        cover,
+        actor.user.id,
+        ip,
+        user_agent,
+        UploadOrigin::default(),
+    )
+    .await
+}
+
+/// `create_item`'s Phase 11 keyword arguments (`initial_status`,
+/// `source_type`, `source_ref`); the default is a plain upload.
+pub(crate) struct UploadOrigin {
+    pub initial_status: &'static str,
+    pub source_type: &'static str,
+    pub source_ref: Option<Value>,
+}
+
+impl Default for UploadOrigin {
+    fn default() -> Self {
+        Self {
+            initial_status: "draft",
+            source_type: "upload",
+            source_ref: None,
+        }
+    }
+}
+
+/// `library_service.validate_upload_content` — the public §7 upload
+/// validator (extension + size cap + magic bytes) other modules use.
+pub(crate) fn validate_upload_content(
+    kind: &str,
+    filename: Option<&str>,
+    content: &[u8],
+) -> ApiResult<(String, String)> {
+    validate_upload(kind, filename, content)
+}
+
+/// `create_item(...)` with a file and no cover, for the Telegram
+/// channel import (Phase 11): `title` is the localized dict, the item
+/// lands with the given origin. Returns the new item id.
+pub(crate) async fn create_imported_item(
+    state: &AppState,
+    db: &Db,
+    kind: &str,
+    title: Value,
+    content: Vec<u8>,
+    filename: String,
+    actor_id: Uuid,
+    origin: UploadOrigin,
+) -> ApiResult<Uuid> {
+    let meta = CreateMeta {
+        kind: kind.to_string(),
+        title: Some(title),
+        external_url: None,
+        description: None,
+        scholar_id: None,
+        topic_tags: Vec::new(),
+        related_lesson_id: None,
+        religious_place_ref: None,
+        visibility: "registered".to_string(),
+        ai_scopes: Vec::new(),
+        include_in_fatwa_rag: false,
+        download_policy: None,
+        duration_seconds: None,
+    };
+    let item = create_upload_item_with(
+        state,
+        db,
+        &meta,
+        content,
+        Some(filename),
+        None,
+        actor_id,
+        None,
+        None,
+        origin,
+    )
+    .await?;
+    Ok(item.id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_upload_item_with(
+    state: &AppState,
+    db: &Db,
+    meta: &CreateMeta,
+    content: Vec<u8>,
+    filename: Option<String>,
+    cover: Option<(Vec<u8>, Option<String>)>,
+    actor_id: Uuid,
+    ip: Option<&str>,
+    user_agent: Option<&str>,
+    origin: UploadOrigin,
+) -> ApiResult<FullItem> {
     if !usable_title(meta.title.as_ref()) {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -2020,7 +2120,7 @@ async fn create_upload_item(
         "library.upload_rejected_infected",
         "library_item",
         ScanAudit {
-            actor_id: Some(actor.user.id),
+            actor_id: Some(actor_id),
             actor_type: "admin",
             ip,
             user_agent,
@@ -2036,7 +2136,7 @@ async fn create_upload_item(
             "library.upload_rejected_infected",
             "library_item",
             ScanAudit {
-                actor_id: Some(actor.user.id),
+                actor_id: Some(actor_id),
                 actor_type: "admin",
                 ip,
                 user_agent,
@@ -2063,7 +2163,10 @@ async fn create_upload_item(
 
     let now = utc_now();
     let size = content.len() as i32;
-    let mut item = new_item_base(&meta.kind, actor.user.id, now);
+    let mut item = new_item_base(&meta.kind, actor_id, now);
+    item.workflow_status = origin.initial_status.to_string();
+    item.source_type = origin.source_type.to_string();
+    item.source_ref = origin.source_ref.clone();
     item.title = meta.title.clone().unwrap();
     item.description = meta.description.clone();
     item.cover_media_key = cover_key;
@@ -2102,14 +2205,14 @@ async fn create_upload_item(
         json!({
             "kind": item.kind,
             "visibility": item.visibility,
-            "source_type": "upload",
+            "source_type": origin.source_type,
             "file_size_bytes": content.len(),
         }),
     )
     .await?;
     log_audit(
         db,
-        Some(actor.user.id),
+        Some(actor_id),
         "admin",
         "library.item.create",
         "library_item",
