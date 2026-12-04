@@ -1004,7 +1004,7 @@ impl Worker {
 
     /// Poll once and start every claimable job (bounded by `max_jobs`).
     /// Returns the number of jobs started.
-    pub async fn poll_once(
+    async fn poll_once(
         self: &Arc<Self>,
         sem: &Arc<Semaphore>,
         tasks: &mut tokio::task::JoinSet<()>,

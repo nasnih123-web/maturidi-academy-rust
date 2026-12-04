@@ -2053,6 +2053,7 @@ pub(crate) fn validate_upload_content(
 /// `create_item(...)` with a file and no cover, for the Telegram
 /// channel import (Phase 11): `title` is the localized dict, the item
 /// lands with the given origin. Returns the new item id.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_imported_item(
     state: &AppState,
     db: &Db,
