@@ -368,3 +368,136 @@ async fn wave9_pr2_arq_bridge_enqueue() {
         .await
         .expect("DEL");
 }
+
+/// ADR-192: the Rust ARQ consumer (`maturidi-api-rs worker telegram`)
+/// picks a bridge-enqueued `telegram_publish_message` job off the real
+/// Redis queue, runs `send_pending`, stores an arq result pickle and
+/// clears the job keys; an unknown function finishes as failed.
+#[tokio::test]
+async fn wave9_pr2_rust_worker_consumes_telegram_queue() {
+    use maturidi_api_rs::arq_worker::{default_registry, pickle, QueueSettings, Worker};
+    use maturidi_api_rs::jobs::{enqueue, ArqArg};
+    use maturidi_api_rs::IntoArg;
+    let Some(url) = redis_url() else {
+        eprintln!("wave9_pr2_rust_worker_consumes_telegram_queue: REDIS_URL unset, skipping");
+        return;
+    };
+    let db = Db::connect("sqlite://:memory:").await.expect("sqlite");
+    maturidi_api_rs::init_test_schema(&db)
+        .await
+        .expect("schema");
+    let mut cfg = test_config(&url);
+    cfg.job_bridge = "arq".to_string();
+    let state = AppState::with_db(cfg, Some(db.clone()));
+    let published_id = uuid::Uuid::new_v4();
+    db.execute(
+        "INSERT INTO telegram_published (id, source_content_type, source_content_id, \
+         distribution_target, idempotency_key, status, retry_count, created_at) \
+         VALUES (?, 'religious_place', ?, '@w', ?, 'pending', 0, ?)",
+        &[
+            published_id.into_arg(),
+            uuid::Uuid::new_v4().to_string().into_arg(),
+            format!("wave9-pr2-{published_id}").into_arg(),
+            chrono::Utc::now().into_arg(),
+        ],
+    )
+    .await
+    .expect("insert");
+    let job_id = enqueue(
+        &state,
+        "telegram",
+        "telegram_publish_message",
+        &[],
+        &[("published_id", ArqArg::Str(published_id.to_string()))],
+    )
+    .await
+    .expect("enqueued");
+    let bogus_id = enqueue(&state, "telegram", "no_such_function", &[], &[])
+        .await
+        .expect("enqueued");
+
+    let worker = Worker::new(
+        state.clone(),
+        QueueSettings::for_queue("telegram").unwrap(),
+        default_registry(),
+    )
+    .expect("worker");
+    let mut conn = redis_conn(&url).await;
+    let probe_url = url.clone();
+    let shutdown = async move {
+        let mut c = redis_conn(&probe_url).await;
+        for _ in 0..200 {
+            let a: bool = redis::cmd("EXISTS")
+                .arg(format!("arq:result:{job_id}"))
+                .query_async(&mut c)
+                .await
+                .unwrap_or(false);
+            let b: bool = redis::cmd("EXISTS")
+                .arg(format!("arq:result:{bogus_id}"))
+                .query_async(&mut c)
+                .await
+                .unwrap_or(false);
+            if a && b {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), worker.run(shutdown))
+        .await
+        .expect("worker finished");
+
+    // send_pending ran: unknown content → failed / content not found.
+    let row = db
+        .fetch_one(
+            "SELECT status, error FROM telegram_published WHERE id = ?",
+            &[published_id.into_arg()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.try_get::<String, _>("status").unwrap(), "failed");
+    assert_eq!(
+        row.try_get::<Option<String>, _>("error")
+            .unwrap()
+            .as_deref(),
+        Some("content not found")
+    );
+    let raw: Vec<u8> = redis::cmd("GET")
+        .arg(format!("arq:result:{job_id}"))
+        .query_async(&mut conn)
+        .await
+        .expect("result");
+    let result = pickle::loads(&raw).expect("result pickle");
+    assert_eq!(result["s"], serde_json::json!(true));
+    assert_eq!(result["f"], serde_json::json!("telegram_publish_message"));
+    assert_eq!(result["q"], serde_json::json!("telegram"));
+    assert_eq!(result["r"]["status"], serde_json::json!("failed"));
+    assert_eq!(result["t"], serde_json::json!(1));
+    for key in [
+        format!("arq:job:{job_id}"),
+        format!("arq:in-progress:{job_id}"),
+        format!("arq:retry:{job_id}"),
+    ] {
+        let exists: bool = redis::cmd("EXISTS")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!(!exists, "{key} cleared");
+    }
+    let score: Option<f64> = redis::cmd("ZSCORE")
+        .arg("telegram")
+        .arg(&job_id)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!(score.is_none());
+    // The unknown function finished as a failed result.
+    let raw: Vec<u8> = redis::cmd("GET")
+        .arg(format!("arq:result:{bogus_id}"))
+        .query_async(&mut conn)
+        .await
+        .expect("bogus result");
+    assert_eq!(&raw[..2], &[0x80, 0x02]);
+    assert!(raw.windows(9).any(|w| w == b"not found"));
+}

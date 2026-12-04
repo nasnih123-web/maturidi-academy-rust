@@ -20,6 +20,20 @@ pub struct ApiError {
     pub details: Value,
 }
 
+/// `"<status> <code>: <message>"` — for logs and job results (Python's
+/// `str(APIError)` carries the same three parts).
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {}: {}",
+            self.status.as_u16(),
+            self.code,
+            self.message
+        )
+    }
+}
+
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
