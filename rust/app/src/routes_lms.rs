@@ -426,14 +426,46 @@ async fn unique_cert_code(db: &Db) -> Result<String, ApiError> {
     ))
 }
 
+/// `_L(texts, locale)` — the localized text for the PDF: the locale,
+/// then `fa`, then the first value, else `""`.
+fn pdf_text(texts: &Value, locale: &str) -> String {
+    fn truthy(v: &Value) -> Option<String> {
+        match v {
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
+            Value::Null | Value::String(_) | Value::Bool(false) => None,
+            Value::Array(a) if a.is_empty() => None,
+            Value::Object(o) if o.is_empty() => None,
+            Value::Number(n) if n.as_f64() == Some(0.0) => None,
+            other => Some(other.to_string()),
+        }
+    }
+    let Some(obj) = texts.as_object().filter(|o| !o.is_empty()) else {
+        return String::new();
+    };
+    if let Some(s) = obj.get(locale).and_then(truthy) {
+        return s;
+    }
+    if let Some(s) = obj.get("fa").and_then(truthy) {
+        return s;
+    }
+    match obj.values().next() {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => "None".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
 /// `service._maybe_issue_certificate` — all lessons completed +
 /// prerequisite chain satisfied → issue the certificate record
 /// (idempotent: an existing certificate returns `None`).
-/// The PDF itself is NOT rendered here (reportlab sidecar, ADR-051):
-/// `pdf_storage_ref` stays NULL until the sidecar renders it, so the
-/// download routes answer 404 until then — never a faked PDF.
+/// The trilingual PDF is rendered inline and stored at
+/// `certificates/{code}.pdf`, and `pdf_storage_ref` points at it
+/// (ADR-191), exactly like Python. A render or storage failure fails
+/// the request before the certificate row is written (Python's
+/// exception rolls the whole session back).
 async fn maybe_issue_certificate(
     db: &Db,
+    config: &crate::Config,
     user: &AuthCtx,
     course_id: Uuid,
 ) -> Result<Option<String>, ApiError> {
@@ -482,21 +514,38 @@ async fn maybe_issue_certificate(
             &[course_id.into_arg()],
         )
         .await?;
-    if course.is_none() {
+    let Some(course) = course else {
         return Ok(None);
-    }
+    };
     let code = unique_cert_code(db).await?;
     let cert_id = Uuid::new_v4();
     let now = utc_now();
+    let course_title: Option<Value> = course.try_get("title")?;
+    let course_title = course_title.unwrap_or(Value::Null);
+    let pdf_bytes = crate::pdf::render_certificate_pdf(
+        &user.user.full_name,
+        &pdf_text(&course_title, "fa"),
+        &pdf_text(&course_title, "ar"),
+        &pdf_text(&course_title, "en"),
+        &code,
+        &now.date_naive().format("%Y-%m-%d").to_string(),
+    )
+    .map_err(|e| {
+        tracing::error!("certificate pdf render failed: {e}");
+        ApiError::internal()
+    })?;
+    let key = format!("certificates/{code}.pdf");
+    crate::storage::put_object(config, &key, &pdf_bytes).await?;
     db.execute(
         "INSERT INTO certificates (id, user_id, course_id, code, issued_at, pdf_storage_ref, locale) \
-         VALUES (?, ?, ?, ?, ?, NULL, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
         &[
             cert_id.into_arg(),
             user.user.id.into_arg(),
             course_id.into_arg(),
             code.clone().into_arg(),
             now.into_arg(),
+            key.into_arg(),
             user.user.locale.clone().into_arg(),
         ],
     )
@@ -987,7 +1036,9 @@ pub async fn update_progress(
             }),
         )
         .await?;
-        if let Some(code) = maybe_issue_certificate(db, &ctx, lesson.course_id).await? {
+        if let Some(code) =
+            maybe_issue_certificate(db, &state.config, &ctx, lesson.course_id).await?
+        {
             course_completed = true;
             certificate_code = Some(code);
         }

@@ -77,6 +77,14 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: clippy, rustfmt
+      - name: PDF fonts + poppler (ADR-191)
+        # The native certificate/receipt renderer reads the same system
+        # fonts the Python image used (Noto Sans/Naskh Arabic, DejaVu
+        # Sans); poppler-utils gives pdftotext for the text-equivalence
+        # tests.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-core fonts-dejavu-core poppler-utils
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy

@@ -445,14 +445,13 @@ async fn preflight_404s() {
     assert_eq!(body["error"]["message"], json!("Not Found"));
 }
 
-/// All 8 sidecar-contract routes answer 503 with their route-specific
+/// All 7 sidecar-contract routes answer 503 with their route-specific
 /// code when SIDECAR_URL is unset (the default test config has none).
 #[tokio::test]
 async fn preflight_sidecar_503s_when_unset() {
     let env = Env::sqlite().await;
-    let cases: [(&str, &str, &str, Option<Value>); 8] = [
+    let cases: [(&str, &str, &str, Option<Value>); 7] = [
         ("POST", "/api/v1/fatwa/ask", "fatwa_ask_unavailable", Some(json!({"question": "hi"}))),
-        ("GET", "/api/v1/finance/receipts/00000000-0000-0000-0000-000000000000", "receipt_pdf_unavailable", None),
         ("POST", "/api/v1/quran/hifz/attempts/00000000-0000-0000-0000-000000000000/grade", "hifz_asr_unavailable", Some(json!({}))),
         ("POST", "/api/v1/quran/hifz/attempts/00000000-0000-0000-0000-000000000000/grade-word", "hifz_asr_unavailable", Some(json!({}))),
         ("POST", "/api/v1/quran/hifz/tests/00000000-0000-0000-0000-000000000000/questions/00000000-0000-0000-0000-000000000000/answer", "hifz_asr_unavailable", Some(json!({}))),

@@ -3402,3 +3402,122 @@ pub async fn reject_manual_donation(
 ) -> ApiResult<Json<Value>> {
     review_manual_donation(&state, &headers, peer, &proof_id, body, false).await
 }
+
+// --- receipt PDF (ADR-191) ---------------------------------------------------
+
+/// Python `dict.get(key, "—")` on a campaign title, rendered with
+/// f-string semantics: a missing key is `—`, an explicit JSON null is
+/// `None` (what `f"{None}"` prints), a string is itself, anything else
+/// is its JSON text.
+fn title_part(title: &Value, key: &str) -> String {
+    match title.get(key) {
+        None => "—".to_string(),
+        Some(Value::Null) => "None".to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => if *b { "True" } else { "False" }.to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// `GET /api/v1/finance/receipts/{donation_id}` — the trilingual
+/// receipt PDF, rendered natively (ADR-191; was a sidecar route,
+/// ADR-134). Same order as Python: login (`get_current_user`), then the
+/// UUID path check, then 404 `donation_not_found`, then owner or
+/// `finance.manage` (403 `forbidden`). Attachment `receipt-<id>.pdf`.
+pub async fn receipt_pdf(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(donation_id): Path<String>,
+) -> ApiResult<Response<Body>> {
+    let ctx = authenticate(&state, &headers, "/api/v1/finance/receipts").await?;
+    let id = parse_path_uuid(&donation_id, "donation_id")?;
+    let db = state.db_or_500()?;
+    let Some(row) = db
+        .fetch_optional(
+            "SELECT id, donor_id, payment_intent_id, campaign_id, gateway, gateway_reference, \
+             amount, donor_name, created_at FROM donations WHERE id = ?",
+            &[(id).into_arg()],
+        )
+        .await?
+    else {
+        return Err(ApiError::not_found("donation_not_found", "اهدا یافت نشد"));
+    };
+    let donor_id: Option<Uuid> = row.try_get("donor_id")?;
+    let is_owner = donor_id.is_some_and(|d| d == ctx.user.id);
+    if !is_owner {
+        let has_perm = db
+            .fetch_optional(
+                "SELECT p.id FROM user_roles ur \
+                 JOIN role_permissions rp ON rp.role_id = ur.role_id \
+                 JOIN permissions p ON p.id = rp.permission_id \
+                 WHERE ur.user_id = ? AND p.key = 'finance.manage' LIMIT 1",
+                &[(ctx.user.id).into_arg()],
+            )
+            .await?
+            .is_some();
+        if !has_perm {
+            return Err(ApiError::forbidden("forbidden", "دسترسی کافی نیست"));
+        }
+    }
+    let campaign_id: Option<Uuid> = row.try_get("campaign_id")?;
+    let mut title: Option<Value> = None;
+    if let Some(cid) = campaign_id {
+        if let Some(c) = db
+            .fetch_optional(
+                "SELECT title FROM donation_campaigns WHERE id = ?",
+                &[(cid).into_arg()],
+            )
+            .await?
+        {
+            title = c.try_get::<Option<Value>, _>("title")?;
+        }
+    }
+    // `(campaign.title if campaign else None) or {"fa": "—", ...}`
+    let title = match title {
+        Some(Value::Object(m)) if !m.is_empty() => Value::Object(m),
+        _ => json!({"fa": "—", "ar": "—", "en": "—"}),
+    };
+    let donor_name: Option<String> = row.try_get("donor_name")?;
+    let donor_name = donor_name
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "اهداکنندهٔ گرامی".to_string());
+    let amount: i64 = row.try_get("amount")?;
+    let gateway: String = row.try_get("gateway")?;
+    let gateway_reference: String = row.try_get("gateway_reference")?;
+    let intent_id: Uuid = row.try_get("payment_intent_id")?;
+    let created_at: DateTime<Utc> = row.try_get("created_at")?;
+    let (fa, ar, en) = (
+        title_part(&title, "fa"),
+        title_part(&title, "ar"),
+        title_part(&title, "en"),
+    );
+    let intent_s = intent_id.to_string();
+    let receipt_s = id.to_string();
+    let paid_at = crate::pdf::py_isoformat_utc(&created_at);
+    let fields = crate::pdf::ReceiptFields {
+        donor_name: &donor_name,
+        campaign_title_fa: &fa,
+        campaign_title_ar: &ar,
+        campaign_title_en: &en,
+        amount_irr: amount,
+        gateway: &gateway,
+        gateway_reference: &gateway_reference,
+        intent_id: &intent_s,
+        receipt_id: &receipt_s,
+        paid_at_iso: &paid_at,
+    };
+    let pdf = crate::pdf::render_receipt_pdf(&fields).map_err(|e| {
+        tracing::error!("receipt pdf render failed: {e}");
+        ApiError::internal()
+    })?;
+    let filename = format!("receipt-{id}.pdf");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/pdf")
+        .header(
+            "content-disposition",
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .body(Body::from(pdf))
+        .map_err(|_| ApiError::internal())
+}

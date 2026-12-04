@@ -60,6 +60,7 @@ mod localized;
 pub mod mail;
 pub mod mail_templates;
 pub mod net;
+pub mod pdf;
 mod quran_data;
 mod quran_providers;
 mod ratelimit;
@@ -2155,7 +2156,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/finance/receipts/{donation_id}",
-            get(routes_lift::sidecar_receipt_pdf).layer(DefaultBodyLimit::disable()),
+            get(routes_finance::receipt_pdf),
         )
         .route(
             "/api/v1/quran/hifz/attempts/{attempt_id}/grade",
