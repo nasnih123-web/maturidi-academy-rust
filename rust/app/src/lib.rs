@@ -36,6 +36,7 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 mod adhan;
+pub mod arq_worker;
 mod audit;
 mod auth_service;
 mod authn;
@@ -58,6 +59,7 @@ pub mod http_layers;
 pub mod jobs;
 mod jwt;
 mod library_visibility;
+pub mod maintenance;
 mod localized;
 pub mod mail;
 pub mod mail_templates;

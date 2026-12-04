@@ -261,7 +261,7 @@ pub async fn claim_batch(db: &Db, worker_id: &str, now: DateTime<Utc>) -> Vec<Ev
         Db::Pg(_) => match claim_batch_pg(db, worker_id, now, stale_before).await {
             Ok(rows) => rows,
             Err(err) => {
-                tracing::warn!("dispatcher claim failed: {err}");
+                tracing::warn!("dispatcher claim failed: {err:?}");
                 Vec::new()
             }
         },
@@ -326,7 +326,7 @@ async fn claim_batch_portable(
             .filter_map(|r| r.try_get::<Uuid, _>("event_id").ok())
             .collect::<Vec<_>>(),
         Err(err) => {
-            tracing::warn!("dispatcher candidate scan failed: {err}");
+            tracing::warn!("dispatcher candidate scan failed: {err:?}");
             return Vec::new();
         }
     };
@@ -373,7 +373,7 @@ async fn claim_batch_portable(
     {
         Ok(rows) => rows.iter().filter_map(|r| EventRow::from_row(r).ok()).collect(),
         Err(err) => {
-            tracing::warn!("dispatcher claimed-row read failed: {err}");
+            tracing::warn!("dispatcher claimed-row read failed: {err:?}");
             Vec::new()
         }
     }
@@ -423,7 +423,7 @@ pub async fn dispatch_once(db: &Db, bus: &Bus, worker_id: &str) -> Result<usize,
                 )
                 .await?;
                 tracing::warn!(
-                    "event publish failed ({}), retry {}/{} ({err})",
+                    "event publish failed ({}), retry {}/{} ({err:?})",
                     event.event_id,
                     retry_count,
                     MAX_RETRIES
@@ -457,7 +457,7 @@ pub async fn run_dispatcher(
     );
     while !*stop.borrow() {
         if let Err(err) = dispatch_once(&db, &bus, &worker_id).await {
-            tracing::error!("dispatcher cycle failed: {err}");
+            tracing::error!("dispatcher cycle failed: {err:?}");
         }
         tokio::select! {
             _ = tokio::time::sleep(poll_interval) => {}
