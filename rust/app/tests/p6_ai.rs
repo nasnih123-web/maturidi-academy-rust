@@ -471,7 +471,7 @@ async fn ask_json_answered_through_mock_claude() {
     assert!(system.contains(llm::SYSTEM_PROMPT));
     assert!(system.contains(llm::SAFETY_PROMPT));
     let user = b["messages"][0]["content"].as_str().unwrap();
-    assert!(user.contains("<layer name=\"context\">"), "{user}");
+    assert!(user.contains("<layer name=\"retrieved_context\">"), "{user}");
     assert!(user.contains("<layer name=\"user_input\">"), "{user}");
     assert!(user.contains("نماز جمعه در مذهب حنفی"), "{user}");
 
