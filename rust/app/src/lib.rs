@@ -56,6 +56,7 @@ mod hifz_mutashabihat;
 mod hijri;
 pub mod http_layers;
 pub mod jobs;
+pub mod jobs_telegram;
 mod jwt;
 mod library_visibility;
 mod localized;
@@ -63,6 +64,7 @@ pub mod mail;
 pub mod mail_templates;
 pub mod maintenance;
 pub mod net;
+pub mod pdf;
 pub mod pickle;
 pub mod pyjson;
 mod quran_data;
@@ -100,6 +102,8 @@ pub mod sigv4;
 pub mod storage;
 mod subtitles;
 mod sync;
+pub mod telegram_bot;
+pub mod telegram_mtproto;
 mod totp;
 mod upload_scan;
 pub mod usage_counter;
@@ -127,7 +131,7 @@ pub use routes_api_keys::{
 };
 /// Settings encryption envelope — public so tests (and later admin waves)
 /// can seed stored settings exactly as the app writes them.
-pub use settings::encrypt_value;
+pub use settings::{decrypt_value, encrypt_value};
 /// Signed-URL builder — public so tests can mint valid download URLs
 /// exactly as the app does.
 pub use storage::presigned_url;
@@ -229,6 +233,10 @@ pub struct Config {
     /// to Redis for the Python workers; anything else (default empty)
     /// keeps every trigger's honest `enqueued: false`.
     pub job_bridge: String,
+    /// Telegram Bot API base URL (ADR-192). Default
+    /// `https://api.telegram.org`; tests point it at a mock server.
+    /// Requests go to `{base}/bot{token}/{method}`.
+    pub telegram_api_base: String,
 }
 
 /// `<redacted>` for a set secret, `<empty>` for an unset one — the
@@ -315,6 +323,7 @@ impl std::fmt::Debug for Config {
                 &self.sidecar_connect_timeout_secs,
             )
             .field("job_bridge", &self.job_bridge)
+            .field("telegram_api_base", &self.telegram_api_base)
             .finish()
     }
 }
@@ -382,6 +391,7 @@ impl Default for Config {
             sidecar_stream_idle_secs: 0,
             sidecar_connect_timeout_secs: 0,
             job_bridge: String::new(),
+            telegram_api_base: "https://api.telegram.org".to_string(),
         }
     }
 }
@@ -489,6 +499,11 @@ impl Config {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0),
             job_bridge: std::env::var("JOB_BRIDGE").unwrap_or_default(),
+            telegram_api_base: std::env::var("TELEGRAM_API_BASE")
+                .ok()
+                .map(|v| v.trim().trim_end_matches('/').to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "https://api.telegram.org".to_string()),
         }
     }
 }
@@ -2163,7 +2178,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/finance/receipts/{donation_id}",
-            get(routes_lift::sidecar_receipt_pdf).layer(DefaultBodyLimit::disable()),
+            get(routes_finance::receipt_pdf),
         )
         .route(
             "/api/v1/quran/hifz/attempts/{attempt_id}/grade",

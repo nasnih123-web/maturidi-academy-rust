@@ -2,37 +2,30 @@
 //! `connect_service.py`, `distribute_service.py` and `bot_service.py`
 //! (Wave 7).
 //!
-//! What is native here:
+//! Everything is native (ADR-192):
 //! - `/webhook` — the Telegram secret is verified exactly like
 //!   Python (`X-Telegram-Bot-Api-Secret-Token` against the
 //!   `telegram.webhook_secret` setting, constant-time compare) before
 //!   anything else happens; non-`tg:` updates are ignored with
 //!   `{"ok": true, "ignored": true}`; `tg:` callbacks run the full
 //!   one-shot / expiry / HMAC checks and the fatwa-submission
-//!   transition through the authorised path.
-//! - `/status/public`, `/connect/status`, `/connect/disconnect`,
-//!   `/distribute/policies`, `/distribute/log` — pure settings/DB
-//!   reads and writes, fully native.
-//! - `/distribute/publish`, `/distribute/retry`, `/import` — rows
-//!   and audits are written exactly like Python, but there is no ARQ
-//!   worker in the Rust binary, so nothing is ever enqueued
-//!   (`enqueued: false`, `error: "worker unavailable — retry later"`)
-//!   — the honest Redis-down path Python itself takes.
-//! - `/distribute/approve` runs `send_pending`; `/distribute/revoke`
-//!   runs the delete path. Both degrade honestly when the bot cannot
-//!   send (see below).
-//!
-//! What is NOT native (see SYN-02 / SYN-03 in the wave report):
-//! - The Telethon MTProto client (connect code request/confirm) and
-//!   the python-telegram-bot runtime (sending, deleting, answering
-//!   callback queries) do not exist in the Rust binary. Code
-//!   request/confirm validate everything locally, then answer an
-//!   honest 503 `telegram_unavailable`; sends fail exactly the way
-//!   Python fails them with no token (`failed` / `bot unavailable
-//!   or send failed`), never with a fabricated message id.
-//! - The Wave 7 admin control-centre distribution gate
-//!   (`_telegram_allowed`) is not ported; Python fails open on a
-//!   gate error, and Rust fails open the same way.
+//!   transition through the authorised path, then answer the callback
+//!   query through the Bot API.
+//! - `/connect/request-code` and `/connect/confirm-code` drive a real
+//!   MTProto user client (`telegram_mtproto`, grammers) and store the
+//!   session in Telethon's `StringSession` format, encrypted in
+//!   `telegram.session` (2FA, 409 already connected, 422 code/password
+//!   errors, 502 when Telegram returns no code hash / no session).
+//! - `/distribute/publish`, `/distribute/retry`, `/import` enqueue the
+//!   ARQ `telegram` jobs through the bridge (ADR-188); the jobs run in
+//!   the Rust `telegram` worker (`jobs_telegram`). With the bridge off
+//!   or Redis down the row keeps Python's honest `worker unavailable`.
+//! - `send_pending` sends through the Bot API (`telegram_bot`, reqwest)
+//!   behind the control-centre distribution gate (`_telegram_allowed`,
+//!   fail-open); `/distribute/revoke` deletes through the Bot API.
+//! - The fatwa hooks (`notify_review_request` on `in_review`,
+//!   `auto_publish_if_policy` on `published`) run after every
+//!   submission transition and never break the fatwa path.
 
 use std::net::SocketAddr;
 
@@ -152,18 +145,6 @@ async fn default_channel(db: &Db, config: &crate::Config) -> Result<Option<Strin
     }))
 }
 
-/// Sending a message needs the python-telegram-bot runtime, which is
-/// not in the Rust binary (SYN-03): always `None`, exactly like
-/// Python with no token configured.
-fn send_message_unavailable() -> Option<i64> {
-    None
-}
-
-/// Deleting a message needs the bot runtime: always `false`.
-fn delete_message_unavailable() -> bool {
-    false
-}
-
 // --- webhook -----------------------------------------------------------------
 
 /// `verify_webhook_secret` — the expected secret comes from the
@@ -219,7 +200,7 @@ pub async fn telegram_webhook(
             .get("id")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        let result = apply_callback(db, &state.config, nonce, callback_query_id.as_deref()).await?;
+        let result = apply_callback(&state, nonce, callback_query_id.as_deref()).await?;
         return Ok(Json(json!({ "ok": true, "result": result })));
     }
     Ok(Json(json!({ "ok": true, "ignored": true })))
@@ -248,11 +229,12 @@ fn sign_nonce(config: &crate::Config, nonce: &str, op: &str, content_id: &str) -
 /// authorised path (`is_approver` on the bound actor), exactly like
 /// Python's `submissions_service.transition`.
 async fn apply_callback(
-    db: &Db,
-    config: &crate::Config,
+    state: &AppState,
     nonce: &str,
-    _callback_query_id: Option<&str>,
+    callback_query_id: Option<&str>,
 ) -> Result<Value, ApiError> {
+    let db = state.db_or_500()?;
+    let config = &state.config;
     let row = db
         .fetch_optional(
             "SELECT nonce, source_content_type, source_content_id, op, actor_user_id, \
@@ -350,8 +332,18 @@ async fn apply_callback(
         None,
     )
     .await?;
-    // `answer_callback_query` needs the bot runtime; the answer is
-    // best-effort and its result is ignored in Python too.
+    // `answer_callback_query` after the commit — best-effort, its
+    // result is ignored in Python too.
+    if let Some(cq) = callback_query_id {
+        let text = if op == "approve" {
+            "✅ تأیید شد"
+        } else {
+            "❌ رد شد"
+        };
+        let _ =
+            crate::telegram_bot::answer_callback_query(db, config, &state.client, cq, Some(text))
+                .await;
+    }
     Ok(result)
 }
 
@@ -441,9 +433,7 @@ async fn transition_submission_for_callback(
 
 // --- connect (Telethon) ------------------------------------------------------
 
-/// `connect_service._mask_phone` — kept for the day the MTProto
-/// sidecar lands (request-code answers 503 until then, SYN-02).
-#[allow(dead_code)]
+/// `connect_service._mask_phone`.
 fn mask_phone(phone: &str) -> String {
     let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.len() <= 4 {
@@ -470,7 +460,10 @@ fn validate_phone(phone: &str) -> Result<String, ApiError> {
     Ok(cleaned)
 }
 
-async fn telethon_creds(db: &Db, config: &crate::Config) -> Result<(i64, String), ApiError> {
+pub(crate) async fn telethon_creds(
+    db: &Db,
+    config: &crate::Config,
+) -> Result<(i64, String), ApiError> {
     let api_id_raw = get_setting(db, config, "telegram.api_id").await?;
     let api_hash = get_setting(db, config, "telegram.api_hash").await?;
     if api_id_raw.as_deref().unwrap_or("").is_empty()
@@ -519,42 +512,133 @@ fn connect_status_json(st: &ConnectStatusOut) -> Value {
     json!({ "connected": st.connected, "phone_masked": st.phone_masked })
 }
 
-/// `POST /api/v1/telegram/connect/request-code` — everything up to
-/// the Telethon call is validated faithfully; sending the code needs
-/// the MTProto client, which is not in the Rust binary (SYN-02), so
-/// the honest answer is 503 `telegram_unavailable`.
+/// `PENDING_TTL_SECONDS` — the code request stays valid ten minutes.
+const PENDING_TTL_SECONDS: i64 = 600;
+
+/// `_write_settings` — upsert (`Some`) or delete (`None`) several
+/// keys, then invalidate the settings cache (hot reload).
+async fn write_settings(
+    state: &AppState,
+    db: &Db,
+    values: &[(&str, Option<&str>)],
+) -> Result<(), ApiError> {
+    for (key, value) in values {
+        match value {
+            Some(v) => crate::settings::stage_setting(db, &state.config, key, v).await?,
+            None => {
+                db.execute(
+                    "DELETE FROM platform_settings WHERE key = ?",
+                    &[(*key).into_arg()],
+                )
+                .await?;
+            }
+        }
+    }
+    state.bump_settings_version();
+    Ok(())
+}
+
+fn mt_internal(e: crate::telegram_mtproto::MtError) -> ApiError {
+    tracing::error!("telegram connect: {e}");
+    ApiError::internal()
+}
+
+/// `POST /api/v1/telegram/connect/request-code` — step 1: Telegram
+/// sends the login code; the `phone_code_hash` and the pre-login
+/// session (same auth key, same DC, so step 2 is not "expired") are
+/// kept encrypted for ten minutes.
 pub async fn connect_request_code(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: ConnectInfo<SocketAddr>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    admin_ctx(&state, &headers).await?;
+    let ctx = admin_ctx(&state, &headers).await?;
     let db = state.db_or_500()?;
     let parsed = parse_body(&body)?;
     let phone_raw = req_str(&parsed, "phone", 5, 20)?;
-    let _phone = validate_phone(&phone_raw)?;
-    let (_api_id, _api_hash) = telethon_creds(db, &state.config).await?;
-    Err(ApiError::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "telegram_unavailable",
-        "اتصال تلگرام (Telethon) در نسخهٔ Rust پیکربندی نشده است",
-    ))
+    let phone = validate_phone(&phone_raw)?;
+    let (api_id, api_hash) = telethon_creds(db, &state.config).await?;
+
+    let mut client = crate::telegram_mtproto::create_client(None, api_id as i32, api_hash);
+    let outcome: Result<(String, String), ApiError> = async {
+        client.connect().await.map_err(mt_internal)?;
+        if client.is_user_authorized().await.map_err(mt_internal)? {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "telegram_already_connected",
+                "حساب تلگرام قبلاً متصل است",
+            ));
+        }
+        let hash = client
+            .send_code_request(&phone)
+            .await
+            .map_err(mt_internal)?;
+        let Some(hash) = hash.filter(|h| !h.is_empty()) else {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "telegram_code_failed",
+                "ارسال کد ورود ناموفق بود",
+            ));
+        };
+        Ok((hash, client.save_session()))
+    }
+    .await;
+    client.disconnect().await;
+    let (phone_code_hash, pending_session) = outcome?;
+
+    let expires_at = utc_now() + chrono::Duration::seconds(PENDING_TTL_SECONDS);
+    let expires_iso = crate::pdf::py_isoformat_utc(&expires_at);
+    write_settings(
+        &state,
+        db,
+        &[
+            ("telegram.pending_phone", Some(phone.as_str())),
+            (
+                "telegram.pending_phone_code_hash",
+                Some(phone_code_hash.as_str()),
+            ),
+            ("telegram.pending_expires_at", Some(expires_iso.as_str())),
+            ("telegram.pending_session", Some(pending_session.as_str())),
+        ],
+    )
+    .await?;
+    let (ip, ua) = audit_ip_ua(&state, &headers, peer.0);
+    log_audit(
+        db,
+        Some(ctx.user.id),
+        "admin",
+        "telegram.connect.request_code",
+        "telegram_connection",
+        Some("primary"),
+        None,
+        Some(json!({"phone_masked": mask_phone(&phone), "code_sent": true})),
+        ip.as_deref(),
+        ua.as_deref(),
+    )
+    .await?;
+    Ok(Json(json!({
+        "phone_masked": mask_phone(&phone),
+        "expires_in": PENDING_TTL_SECONDS,
+    })))
 }
 
-/// `POST /api/v1/telegram/connect/confirm-code` — the pending-code
-/// checks are faithful; verifying the code against Telegram needs
-/// the MTProto client (SYN-02), so the honest answer is 503.
+/// `POST /api/v1/telegram/connect/confirm-code` — step 2: sign in with
+/// the code (and the 2FA password when the account has one) on the
+/// pending session, then store the session (Telethon `StringSession`
+/// format, encrypted). The session value is never audited.
 pub async fn connect_confirm_code(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: ConnectInfo<SocketAddr>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    admin_ctx(&state, &headers).await?;
+    let ctx = admin_ctx(&state, &headers).await?;
     let db = state.db_or_500()?;
     let parsed = parse_body(&body)?;
     let phone_raw = req_str(&parsed, "phone", 5, 20)?;
     let code_raw = req_str(&parsed, "code", 1, 32)?;
-    let _password = opt_str_raw_max(&parsed, "password", 256)?;
+    let password = opt_str_raw_max(&parsed, "password", 256)?;
     let phone = validate_phone(&phone_raw)?;
     let code = code_raw.trim().to_string();
     if code.is_empty() {
@@ -568,28 +652,117 @@ pub async fn connect_confirm_code(
     let phone_code_hash =
         get_setting(db, &state.config, "telegram.pending_phone_code_hash").await?;
     let expires_raw = get_setting(db, &state.config, "telegram.pending_expires_at").await?;
+    let pending_session = get_setting(db, &state.config, "telegram.pending_session").await?;
     let expires_at = expires_raw.as_deref().and_then(parse_datetime_str);
-    let expired = match (
+    let valid = match (
         pending_phone.as_deref(),
         phone_code_hash.as_deref(),
         expires_at,
     ) {
-        (Some(p), Some(h), Some(exp)) => p != phone || h.is_empty() || exp < utc_now(),
-        _ => true,
+        (Some(p), Some(h), Some(exp)) => {
+            !p.is_empty() && !h.is_empty() && p == phone && exp >= utc_now()
+        }
+        _ => false,
     };
-    if expired {
+    if !valid {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "code_expired_or_invalid",
             "کد ورود منقضی یا نامعتبر است؛ دوباره درخواست بدهید",
         ));
     }
-    let (_api_id, _api_hash) = telethon_creds(db, &state.config).await?;
-    Err(ApiError::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "telegram_unavailable",
-        "اتصال تلگرام (Telethon) در نسخهٔ Rust پیکربندی نشده است",
-    ))
+    let phone_code_hash = phone_code_hash.unwrap_or_default();
+    let (api_id, api_hash) = telethon_creds(db, &state.config).await?;
+    let mut client = crate::telegram_mtproto::create_client(
+        pending_session.filter(|s| !s.is_empty()),
+        api_id as i32,
+        api_hash,
+    );
+    let outcome: Result<String, ApiError> = async {
+        use crate::telegram_mtproto::MtError;
+        client.connect().await.map_err(mt_internal)?;
+        match client
+            .sign_in_with_code(&phone, &code, &phone_code_hash)
+            .await
+        {
+            Ok(()) => {}
+            Err(MtError::PasswordNeeded) => {
+                let Some(pw) = password.as_deref().filter(|p| !p.is_empty()) else {
+                    return Err(ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "password_required",
+                        "این حساب رمز دومرحله‌ای دارد؛ password را هم بفرستید",
+                    ));
+                };
+                client
+                    .sign_in_with_password(pw)
+                    .await
+                    .map_err(mt_internal)?;
+            }
+            Err(MtError::CodeExpired) => {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "code_expired_or_invalid",
+                    "کد ورود منقضی شده است؛ کد تازه درخواست کنید",
+                ));
+            }
+            Err(MtError::CodeInvalid) => {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "bad_code",
+                    "کد ورود نامعتبر است",
+                ));
+            }
+            Err(e) => return Err(mt_internal(e)),
+        }
+        let session = client.save_session();
+        if session.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "telegram_session_failed",
+                "ذخیرهٔ session ناموفق بود",
+            ));
+        }
+        Ok(session)
+    }
+    .await;
+    client.disconnect().await;
+    let session_str = outcome?;
+
+    let masked = mask_phone(&phone);
+    write_settings(
+        &state,
+        db,
+        &[
+            ("telegram.session", Some(session_str.as_str())),
+            ("telegram.phone_masked", Some(masked.as_str())),
+            ("telegram.pending_phone", None),
+            ("telegram.pending_phone_code_hash", None),
+            ("telegram.pending_expires_at", None),
+            ("telegram.pending_session", None),
+        ],
+    )
+    .await?;
+    let (ip, ua) = audit_ip_ua(&state, &headers, peer.0);
+    log_audit(
+        db,
+        Some(ctx.user.id),
+        "admin",
+        "telegram.connect.confirm_code",
+        "telegram_connection",
+        Some("primary"),
+        None,
+        Some(json!({
+            "field": "telegram_session",
+            "changed": true,
+            "phone_masked": masked,
+        })),
+        ip.as_deref(),
+        ua.as_deref(),
+    )
+    .await?;
+    tracing::info!("telegram account connected");
+    Ok(Json(json!({ "connected": true, "phone_masked": masked })))
 }
 
 /// `GET /api/v1/telegram/connect/status`.
@@ -1168,12 +1341,42 @@ pub async fn request_publish(
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let ctx = admin_ctx(&state, &headers).await?;
-    let db = state.db_or_500()?;
     let parsed = parse_body(&body)?;
     let content_type = req_str(&parsed, "content_type", 1, 64)?;
     let content_id = req_str(&parsed, "content_id", 1, 64)?;
     let targets = opt_str_list(&parsed, "targets")?;
     let idempotency_key = opt_str_raw(&parsed, "idempotency_key", 128)?;
+    let (ip, ua) = audit_ip_ua(&state, &headers, peer.0);
+    let results = request_publish_core(
+        &state,
+        &content_type,
+        &content_id,
+        ctx.user.id,
+        targets,
+        idempotency_key,
+        ip.as_deref(),
+        ua.as_deref(),
+    )
+    .await?;
+    Ok(Json(json!(results)))
+}
+
+/// `distribute_service.request_publish` — shared by the admin route
+/// and the auto-publish hook (system actor, no ip/ua).
+#[allow(clippy::too_many_arguments)]
+async fn request_publish_core(
+    state: &AppState,
+    content_type: &str,
+    content_id: &str,
+    actor_id: Uuid,
+    targets: Option<Vec<String>>,
+    idempotency_key: Option<String>,
+    ip: Option<&str>,
+    ua: Option<&str>,
+) -> Result<Vec<Value>, ApiError> {
+    let db = state.db_or_500()?;
+    let content_type = content_type.to_string();
+    let content_id = content_id.to_string();
     let policy = fetch_policy(db, &content_type).await?;
     let mut channel_targets: Vec<String> = targets.unwrap_or_else(|| {
         policy
@@ -1206,7 +1409,6 @@ pub async fn request_publish(
     // Python creates the policy row (get-or-create) before the loop;
     // create it now that the request is known to succeed.
     let _ = get_or_create_policy(db, &content_type).await?;
-    let (ip, ua) = audit_ip_ua(&state, &headers, peer.0);
     let mut results: Vec<Value> = Vec::new();
     for target in &channel_targets {
         let key = idempotency_key
@@ -1242,7 +1444,7 @@ pub async fn request_publish(
         .await?;
         log_audit(
             db,
-            Some(ctx.user.id),
+            Some(actor_id),
             "admin",
             "telegram.publish.request",
             "telegram_published",
@@ -1253,13 +1455,13 @@ pub async fn request_publish(
                 "content_id": content_id,
                 "target": target,
             })),
-            ip.as_deref(),
-            ua.as_deref(),
+            ip,
+            ua,
         )
         .await?;
         // `telegram_publish_message(published_id=...)` via the ARQ
         // bridge (ADR-188); not enqueued -> pending with an honest error.
-        if !enqueue_publish(&state, id).await {
+        if !enqueue_publish(state, id).await {
             db.execute(
                 "UPDATE telegram_published SET error = 'worker unavailable — retry later' WHERE id = ?",
                 &[(id).into_arg()],
@@ -1271,7 +1473,7 @@ pub async fn request_publish(
             .ok_or_else(ApiError::internal)?;
         results.push(published_out(&row));
     }
-    Ok(Json(json!(results)))
+    Ok(results)
 }
 
 /// `GET /api/v1/telegram/distribute/log` — publish log, newest first.
@@ -1318,15 +1520,47 @@ pub async fn publish_log(
     Ok(Json(json!({ "items": items, "total": total })))
 }
 
+/// `TELEGRAM_CONTENT_DOMAINS` (`control_registry.py`) — Telegram
+/// content type → control-centre domain.
+fn telegram_content_domain(content_type: &str) -> Option<&'static str> {
+    match content_type {
+        "fatwa_submission" => Some("fatwa"),
+        "library_item" => Some("library"),
+        "religious_place" => Some("places"),
+        _ => None,
+    }
+}
+
+/// `_telegram_allowed` — the serve-time distribution gate (Phase 14,
+/// ADR-0011). Unknown content type → allowed; any gate error → allowed
+/// (fail-open, logged), exactly like Python.
+async fn telegram_allowed(db: &Db, row: &PublishedRow) -> bool {
+    let Some(domain) = telegram_content_domain(&row.source_content_type) else {
+        return true;
+    };
+    match crate::routes_admin_content::is_channel_allowed(
+        db,
+        domain,
+        &row.source_content_type,
+        &row.source_content_id,
+        "telegram",
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!("telegram distribution gate failed (fail-open): {e}");
+            true
+        }
+    }
+}
+
 /// `send_pending` — the ARQ job body: send one `pending` row.
-/// Idempotent on `sent`. The distribution gate fails open (the admin
-/// control-centre module is not ported — SYN-04); the bot send
-/// degrades honestly to `failed` without a bot runtime (SYN-03).
-async fn send_pending(
-    db: &Db,
-    _config: &crate::Config,
-    published_id: Uuid,
-) -> Result<Value, ApiError> {
+/// Idempotent on `sent`; skipped (not sent) when the control centre
+/// forbids Telegram for the content; `failed` (+1 retry) when the bot
+/// has no token or the Bot API refuses.
+pub(crate) async fn send_pending(state: &AppState, published_id: Uuid) -> Result<Value, ApiError> {
+    let db = state.db_or_500()?;
     let Some(mut row) = fetch_published(db, published_id).await? else {
         return Err(ApiError::not_found(
             "publish_not_found",
@@ -1334,6 +1568,34 @@ async fn send_pending(
         ));
     };
     if row.status == "sent" {
+        return Ok(published_out(&row));
+    }
+    if !telegram_allowed(db, &row).await {
+        db.execute(
+            "UPDATE telegram_published SET status = 'skipped', error = 'distribution_forbidden' WHERE id = ?",
+            &[(published_id).into_arg()],
+        )
+        .await?;
+        log_audit(
+            db,
+            None,
+            "system",
+            "telegram.publish.skipped",
+            "telegram_published",
+            Some(&published_id.to_string()),
+            None,
+            Some(json!({
+                "reason": "distribution_forbidden",
+                "content_type": row.source_content_type,
+                "content_id": row.source_content_id,
+            })),
+            None,
+            None,
+        )
+        .await?;
+        let row = fetch_published(db, published_id)
+            .await?
+            .ok_or_else(ApiError::internal)?;
         return Ok(published_out(&row));
     }
     let policy = fetch_policy(db, &row.source_content_type).await?;
@@ -1349,8 +1611,17 @@ async fn send_pending(
         row.error = Some("content not found".to_string());
         return Ok(published_out(&row));
     };
-    let _text = render_message(template.as_ref(), &content);
-    let message_id = send_message_unavailable();
+    let text = render_message(template.as_ref(), &content);
+    let message_id = crate::telegram_bot::send_message(
+        db,
+        &state.config,
+        &state.client,
+        &row.distribution_target,
+        &text,
+        None,
+        None,
+    )
+    .await?;
     if let Some(mid) = message_id {
         row.status = "sent".to_string();
         row.published_message_id = Some(mid);
@@ -1409,7 +1680,7 @@ async fn send_pending(
 }
 
 /// `POST /api/v1/telegram/distribute/retry/{published_id}` — back
-/// to `pending`; the re-enqueue honestly fails without a worker.
+/// to `pending` and re-enqueue `telegram_publish_message`.
 pub async fn retry_publish(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1461,8 +1732,8 @@ pub async fn retry_publish(
 }
 
 /// `POST /api/v1/telegram/distribute/revoke/{published_id}` — delete
-/// the Telegram message when possible; without a bot runtime the
-/// delete fails and the status is left as-is.
+/// the Telegram message through the Bot API when it was sent; when the
+/// delete fails the status is left as-is.
 pub async fn revoke_publish(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1479,8 +1750,15 @@ pub async fn revoke_publish(
         ));
     };
     let mut deleted = false;
-    if row.published_message_id.is_some() {
-        deleted = delete_message_unavailable();
+    if let Some(mid) = row.published_message_id {
+        deleted = crate::telegram_bot::delete_message(
+            db,
+            &state.config,
+            &state.client,
+            &row.distribution_target,
+            mid,
+        )
+        .await?;
     }
     if deleted {
         row.status = "deleted".to_string();
@@ -1546,7 +1824,7 @@ pub async fn approve_publish(
         ua.as_deref(),
     )
     .await?;
-    let out = send_pending(db, &state.config, id).await?;
+    let out = send_pending(&state, id).await?;
     Ok(Json(out))
 }
 
@@ -1595,4 +1873,258 @@ pub async fn reject_publish(
     )
     .await?;
     Ok(Json(published_out(&row)))
+}
+
+// --- fatwa hooks (submissions_service.transition) ------------------------------
+
+/// `_system_actor` — the first active `super_admin` (by creation).
+async fn system_actor(db: &Db) -> Result<Uuid, ApiError> {
+    let row = db
+        .fetch_optional(
+            "SELECT u.id FROM users u \
+             JOIN user_roles ur ON ur.user_id = u.id \
+             JOIN roles r ON r.id = ur.role_id \
+             WHERE r.name = 'super_admin' AND u.is_active = TRUE \
+             ORDER BY u.created_at ASC LIMIT 1",
+            &[],
+        )
+        .await?;
+    match row {
+        Some(r) => Ok(r.try_get("id")?),
+        None => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_system_actor",
+            "کاربر سیستمی برای انتشار یافت نشد",
+        )),
+    }
+}
+
+/// `is_telegram_imported` — any `source_type = telegram_import` library
+/// item is excluded from auto-repost (§9.5).
+async fn is_telegram_imported(
+    db: &Db,
+    content_type: &str,
+    content_id: &str,
+) -> Result<bool, ApiError> {
+    if content_type != "library_item" {
+        return Ok(false);
+    }
+    let Ok(id) = content_id.parse::<Uuid>() else {
+        return Ok(false);
+    };
+    let row = db
+        .fetch_optional(
+            "SELECT source_type FROM library_items WHERE id = ?",
+            &[(id).into_arg()],
+        )
+        .await?;
+    Ok(match row {
+        Some(r) => r.try_get::<String, _>("source_type")? == "telegram_import",
+        None => false,
+    })
+}
+
+/// `auto_publish_if_policy` — only when the policy is explicitly
+/// `auto_publish` (and enabled); Telegram-imported content never.
+pub(crate) async fn auto_publish_if_policy(
+    state: &AppState,
+    content_type: &str,
+    content_id: &str,
+) -> Result<Option<Vec<Value>>, ApiError> {
+    let db = state.db_or_500()?;
+    let Some(policy) = fetch_policy(db, content_type).await? else {
+        return Ok(None);
+    };
+    if !policy.is_enabled || policy.policy != "auto_publish" {
+        return Ok(None);
+    }
+    if is_telegram_imported(db, content_type, content_id).await? {
+        tracing::info!(
+            "telegram auto-publish skipped for telegram-imported {content_type}:{content_id}"
+        );
+        return Ok(None);
+    }
+    let system = system_actor(db).await?;
+    let out = request_publish_core(
+        state,
+        content_type,
+        content_id,
+        system,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    Ok(Some(out))
+}
+
+/// `notify_review_request` — the review notice with one-shot signed
+/// approve/reject buttons (24 h), idempotent on `review:{type}:{id}`.
+pub(crate) async fn notify_review_request(
+    state: &AppState,
+    content_type: &str,
+    content_id: &str,
+    actor_id: Uuid,
+) -> Result<Option<Value>, ApiError> {
+    if content_type != "fatwa_submission" {
+        return Ok(None);
+    }
+    let db = state.db_or_500()?;
+    if !bot_enabled(db, &state.config).await? {
+        return Ok(None);
+    }
+    let key = format!("review:{content_type}:{content_id}");
+    if let Some(existing) = db
+        .fetch_optional(
+            &format!("SELECT {PUBLISHED_COLS} FROM telegram_published WHERE idempotency_key = ?"),
+            &[(key.clone()).into_arg()],
+        )
+        .await?
+    {
+        return Ok(Some(published_out(&published_row_from(&existing)?)));
+    }
+    let Some(content) = fetch_content(db, content_type, content_id).await? else {
+        return Ok(None);
+    };
+    let policy = get_or_create_policy(db, content_type).await?;
+    let mut targets: Vec<String> = policy
+        .target_channels
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(default) = default_channel(db, &state.config).await? {
+        if !targets.contains(&default) {
+            targets.insert(0, default);
+        }
+    }
+    if targets.is_empty() {
+        tracing::info!("telegram review notify: no target channel configured");
+        return Ok(None);
+    }
+    let expires_at = utc_now() + chrono::Duration::hours(24);
+    let mut nonces: Vec<(String, String)> = Vec::new();
+    for op in ["approve", "reject"] {
+        let nonce = {
+            use rand::RngCore;
+            let mut b = [0u8; 8];
+            rand::thread_rng().fill_bytes(&mut b);
+            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+        };
+        let sig = sign_nonce(&state.config, &nonce, op, content_id);
+        db.execute(
+            "INSERT INTO telegram_callbacks (nonce, source_content_type, source_content_id, op, \
+             actor_user_id, signature, expires_at, used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+            &[
+                (nonce.clone()).into_arg(),
+                (content_type).into_arg(),
+                (content_id).into_arg(),
+                (op).into_arg(),
+                (actor_id).into_arg(),
+                (sig).into_arg(),
+                (expires_at).into_arg(),
+                (utc_now()).into_arg(),
+            ],
+        )
+        .await?;
+        nonces.push((op.to_string(), nonce));
+    }
+    let approve = nonces[0].1.clone();
+    let reject = nonces[1].1.clone();
+    let excerpt: String = content.excerpt.chars().take(400).collect();
+    let mut message_id: Option<i64> = None;
+    for target in &targets {
+        message_id = crate::telegram_bot::send_fatwa_review_request(
+            db,
+            &state.config,
+            &state.client,
+            target,
+            &content.title,
+            &excerpt,
+            &approve,
+            &reject,
+            policy.message_template.as_ref(),
+            "fa",
+        )
+        .await?;
+        if message_id.is_some() {
+            break;
+        }
+    }
+    let id = Uuid::new_v4();
+    let now = utc_now();
+    let notified = message_id.is_some();
+    db.execute(
+        "INSERT INTO telegram_published (id, source_content_type, source_content_id, \
+         distribution_target, published_message_id, idempotency_key, status, retry_count, error, \
+         created_at, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+        &[
+            (id).into_arg(),
+            (content_type).into_arg(),
+            (content_id).into_arg(),
+            (targets[0].clone()).into_arg(),
+            (message_id).into_arg(),
+            (key).into_arg(),
+            (if notified { "notified" } else { "failed" }).into_arg(),
+            (if notified {
+                None
+            } else {
+                Some("bot unavailable")
+            })
+            .into_arg(),
+            (now).into_arg(),
+            (if notified { Some(now) } else { None }).into_arg(),
+        ],
+    )
+    .await?;
+    log_audit(
+        db,
+        Some(actor_id),
+        "admin",
+        "telegram.review.notify",
+        "telegram_published",
+        Some(&id.to_string()),
+        None,
+        Some(json!({
+            "content_type": content_type,
+            "content_id": content_id,
+            "notified": notified,
+        })),
+        None,
+        None,
+    )
+    .await?;
+    let row = fetch_published(db, id)
+        .await?
+        .ok_or_else(ApiError::internal)?;
+    Ok(Some(published_out(&row)))
+}
+
+/// The Telegram hook at the end of `submissions_service.transition`:
+/// `published` → auto-publish (policy permitting), `in_review` →
+/// review notice. Any failure is logged and swallowed — Telegram never
+/// breaks the fatwa path.
+pub(crate) async fn fatwa_transition_hook(
+    state: &AppState,
+    submission_id: Uuid,
+    target: &str,
+    actor_id: Uuid,
+) {
+    let id = submission_id.to_string();
+    let res = match target {
+        "published" => auto_publish_if_policy(state, "fatwa_submission", &id)
+            .await
+            .map(|_| ()),
+        "in_review" => notify_review_request(state, "fatwa_submission", &id, actor_id)
+            .await
+            .map(|_| ()),
+        _ => Ok(()),
+    };
+    if let Err(e) = res {
+        tracing::error!("telegram hook failed (non-fatal): {e}");
+    }
 }

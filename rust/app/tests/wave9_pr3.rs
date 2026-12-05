@@ -476,7 +476,6 @@ async fn mail_redact_secrets() {
 
 const SIDECAR_ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/api/v1/fatwa/ask", "fatwa_ask_unavailable"),
-    ("GET", "/api/v1/finance/receipts/11111111-1111-1111-1111-111111111111", "receipt_pdf_unavailable"),
     ("POST", "/api/v1/quran/hifz/attempts/11111111-1111-1111-1111-111111111111/grade", "hifz_asr_unavailable"),
     ("POST", "/api/v1/quran/hifz/attempts/11111111-1111-1111-1111-111111111111/grade-word", "hifz_asr_unavailable"),
     ("POST", "/api/v1/quran/hifz/tests/11111111-1111-1111-1111-111111111111/questions/11111111-1111-1111-1111-111111111111/answer", "hifz_asr_unavailable"),
@@ -534,7 +533,7 @@ async fn mock_sidecar_ok() -> (SocketAddr, Arc<AtomicUsize>) {
 }
 
 #[tokio::test]
-async fn sidecar_forwards_all_eight() {
+async fn sidecar_forwards_all_seven() {
     let (addr, hits) = mock_sidecar_ok().await;
     let mut config = test_config();
     config.sidecar_url = Some(format!("http://{addr}"));
@@ -544,7 +543,7 @@ async fn sidecar_forwards_all_eight() {
         assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
         assert_eq!(body["route"], json!(*path));
     }
-    assert_eq!(hits.load(Ordering::SeqCst), 8);
+    assert_eq!(hits.load(Ordering::SeqCst), 7);
 }
 
 #[tokio::test]

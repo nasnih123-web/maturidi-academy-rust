@@ -2685,9 +2685,10 @@ async fn progress_flow_issues_certificate() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["valid"], json!(true));
 
-    // Download: PDF not rendered by the sidecar yet → 404 (never faked).
-    let (status, body) = env
-        .call(authed(
+    // Download: the PDF was rendered natively on issue (ADR-191) and
+    // stored at certificates/{code}.pdf → 200 with real PDF bytes.
+    let (status, headers, bytes) = env
+        .call_raw(authed(
             req(
                 Method::GET,
                 &format!("/api/v1/lms/certificates/{code}/download"),
@@ -2696,8 +2697,23 @@ async fn progress_flow_issues_certificate() {
             &user_token,
         ))
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(err_code(&body), "certificate_not_found");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get("content-type").unwrap().to_str().unwrap(),
+        "application/pdf"
+    );
+    assert!(bytes.starts_with(b"%PDF"), "rendered certificate is a PDF");
+    let stored_ref: Option<String> = env
+        .db
+        .fetch_one(
+            "SELECT pdf_storage_ref FROM certificates WHERE code = ?",
+            &[code.clone().into_arg()],
+        )
+        .await
+        .unwrap()
+        .try_get("pdf_storage_ref")
+        .unwrap();
+    assert_eq!(stored_ref, Some(format!("certificates/{code}.pdf")));
 
     // Admin list shows the certificate.
     let (status, body) = env
@@ -2764,8 +2780,8 @@ async fn certificate_download_serves_stored_bytes() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let code = body["code"].as_str().unwrap().to_string();
 
-    // Simulate the sidecar: write the PDF bytes under the storage dir
-    // and point the certificate row at them.
+    // Overwrite the natively rendered PDF with known bytes so the
+    // download below can be compared byte for byte.
     let key = format!("certificates/{code}.pdf");
     let dir = format!("{}/certificates", env.state.config.storage_dir);
     std::fs::create_dir_all(&dir).unwrap();

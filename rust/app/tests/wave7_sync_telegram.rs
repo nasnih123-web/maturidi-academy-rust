@@ -24,6 +24,7 @@ use axum::{
     Router,
 };
 use chrono::{Duration, Utc};
+use maturidi_api_rs::telegram_mtproto as mtproto;
 use maturidi_api_rs::{
     build_router, encrypt_value, init_test_schema, AppState, Config, Db, IntoArg, TEST_SCHEMA,
 };
@@ -55,6 +56,15 @@ impl Env {
             .expect("sqlite connect");
         init_test_schema(&db).await.expect("test schema");
         let state = AppState::with_db(test_config(), Some(db.clone()));
+        Self { state, db }
+    }
+
+    async fn sqlite_with(config: Config) -> Self {
+        let db = Db::connect("sqlite://:memory:")
+            .await
+            .expect("sqlite connect");
+        init_test_schema(&db).await.expect("test schema");
+        let state = AppState::with_db(config, Some(db.clone()));
         Self { state, db }
     }
 
@@ -1008,96 +1018,381 @@ async fn telegram_connect_status_and_disconnect() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
 
+// ---- fake MTProto client (Python's `set_client_factory` fake) --------------
+
+#[derive(Default)]
+struct FakeTg {
+    authorized: bool,
+    code_hash: Option<String>,
+    /// "ok" | "password" | "expired" | "invalid"
+    sign_in: String,
+    password_ok: Option<String>,
+    sessions_seen: Vec<Option<String>>,
+    signed_in: bool,
+}
+
+struct FakeClient {
+    st: std::sync::Arc<std::sync::Mutex<FakeTg>>,
+}
+
+impl mtproto::MtprotoClient for FakeClient {
+    fn connect(&mut self) -> mtproto::BoxFut<'_, Result<(), mtproto::MtError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn disconnect(&mut self) -> mtproto::BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+    fn is_user_authorized(&mut self) -> mtproto::BoxFut<'_, Result<bool, mtproto::MtError>> {
+        let v = self.st.lock().unwrap().authorized;
+        Box::pin(async move { Ok(v) })
+    }
+    fn send_code_request<'a>(
+        &'a mut self,
+        _phone: &'a str,
+    ) -> mtproto::BoxFut<'a, Result<Option<String>, mtproto::MtError>> {
+        let v = self.st.lock().unwrap().code_hash.clone();
+        Box::pin(async move { Ok(v) })
+    }
+    fn sign_in_with_code<'a>(
+        &'a mut self,
+        _phone: &'a str,
+        _code: &'a str,
+        _hash: &'a str,
+    ) -> mtproto::BoxFut<'a, Result<(), mtproto::MtError>> {
+        let mut st = self.st.lock().unwrap();
+        let r = match st.sign_in.as_str() {
+            "password" => Err(mtproto::MtError::PasswordNeeded),
+            "expired" => Err(mtproto::MtError::CodeExpired),
+            "invalid" => Err(mtproto::MtError::CodeInvalid),
+            _ => {
+                st.signed_in = true;
+                Ok(())
+            }
+        };
+        Box::pin(async move { r })
+    }
+    fn sign_in_with_password<'a>(
+        &'a mut self,
+        password: &'a str,
+    ) -> mtproto::BoxFut<'a, Result<(), mtproto::MtError>> {
+        let mut st = self.st.lock().unwrap();
+        let r = if st.password_ok.as_deref() == Some(password) {
+            st.signed_in = true;
+            Ok(())
+        } else {
+            Err(mtproto::MtError::Other("PasswordHashInvalidError".into()))
+        };
+        Box::pin(async move { r })
+    }
+    fn save_session(&self) -> String {
+        if self.st.lock().unwrap().signed_in {
+            "1SIGNED-IN-FAKE".to_string()
+        } else {
+            "1PRE-LOGIN-FAKE".to_string()
+        }
+    }
+    fn iter_messages<'a>(
+        &'a mut self,
+        _channel: &'a str,
+        _limit: usize,
+    ) -> mtproto::BoxFut<'a, Result<Vec<mtproto::MtMessage>, mtproto::MtError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn download_media_bytes<'a>(
+        &'a mut self,
+        m: &'a mtproto::MtMessage,
+    ) -> mtproto::BoxFut<'a, Result<Vec<u8>, mtproto::MtError>> {
+        let v = m.media_bytes.clone().unwrap_or_default();
+        Box::pin(async move { Ok(v) })
+    }
+}
+
+fn install_fake(st: std::sync::Arc<std::sync::Mutex<FakeTg>>) {
+    mtproto::set_client_factory(std::sync::Arc::new(move |session, _api_id, _hash| {
+        st.lock().unwrap().sessions_seen.push(session);
+        Box::new(FakeClient { st: st.clone() }) as Box<dyn mtproto::MtprotoClient>
+    }));
+}
+
+async fn setting_plain(env: &Env, key: &str) -> Option<String> {
+    let row = env
+        .db
+        .fetch_optional(
+            "SELECT value FROM platform_settings WHERE key = ?",
+            &[(key).into_arg()],
+        )
+        .await
+        .unwrap()?;
+    let v: Value = row.try_get("value").unwrap();
+    Some(maturidi_api_rs::decrypt_value(&env.state.config, &v).unwrap())
+}
+
+async fn post_tg(env: &Env, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    env.call(authed(req(Method::POST, path, Some(body)), token))
+        .await
+}
+
 #[tokio::test]
-async fn telegram_connect_code_paths_unavailable() {
+async fn telegram_connect_code_flow() {
     let env = Env::sqlite().await;
     let (_uid, token) = telegram_admin(&env, "tg2@example.com").await;
+    let rc = "/api/v1/telegram/connect/request-code";
+    let cc = "/api/v1/telegram/connect/confirm-code";
     // Bad phone → 422 before anything else.
-    let (status, body) = env
-        .call(authed(
-            req(
-                Method::POST,
-                "/api/v1/telegram/connect/request-code",
-                Some(json!({ "phone": "abc" })),
-            ),
-            &token,
-        ))
-        .await;
+    let (status, body) = post_tg(&env, &token, rc, json!({ "phone": "abc" })).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     // No api_id/api_hash configured → 422 telegram_not_configured.
-    let (status, body) = env
-        .call(authed(
-            req(
-                Method::POST,
-                "/api/v1/telegram/connect/request-code",
-                Some(json!({ "phone": "+989123456789" })),
-            ),
-            &token,
-        ))
-        .await;
+    let (status, body) = post_tg(&env, &token, rc, json!({ "phone": "+989123456789" })).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(err_code(&body), "telegram_not_configured");
     // Non-numeric api_id → 422 telegram_bad_api_id.
     seed_setting(&env, "telegram.api_id", "not-a-number").await;
     seed_setting(&env, "telegram.api_hash", "hashvalue").await;
-    let (status, body) = env
-        .call(authed(
-            req(
-                Method::POST,
-                "/api/v1/telegram/connect/request-code",
-                Some(json!({ "phone": "+989123456789" })),
-            ),
-            &token,
-        ))
-        .await;
+    let (status, body) = post_tg(&env, &token, rc, json!({ "phone": "+989123456789" })).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(err_code(&body), "telegram_bad_api_id");
-    // Configured, but no MTProto client in the Rust binary → honest 503.
     seed_setting(&env, "telegram.api_id", "12345").await;
-    let (status, body) = env
-        .call(authed(
-            req(
-                Method::POST,
-                "/api/v1/telegram/connect/request-code",
-                Some(json!({ "phone": "+989123456789" })),
-            ),
-            &token,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(err_code(&body), "telegram_unavailable");
-    // Confirm: expired pending code → 422.
-    seed_setting(&env, "telegram.pending_phone", "+989123456789").await;
-    seed_setting(&env, "telegram.pending_phone_code_hash", "hash").await;
-    let past = (Utc::now() - Duration::minutes(11)).to_rfc3339();
-    seed_setting(&env, "telegram.pending_expires_at", &past).await;
-    let (status, body) = env
-        .call(authed(
-            req(
-                Method::POST,
-                "/api/v1/telegram/connect/confirm-code",
-                Some(json!({ "phone": "+989123456789", "code": "12345" })),
-            ),
-            &token,
-        ))
-        .await;
+
+    let st = std::sync::Arc::new(std::sync::Mutex::new(FakeTg {
+        authorized: true,
+        code_hash: Some("hash-1".into()),
+        sign_in: "password".into(),
+        password_ok: Some("pw-ok".into()),
+        ..Default::default()
+    }));
+    install_fake(st.clone());
+    // Already authorized → 409.
+    let (status, body) = post_tg(&env, &token, rc, json!({ "phone": "+989123456789" })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(err_code(&body), "telegram_already_connected");
+    // Telegram returns no phone_code_hash → 502.
+    {
+        let mut s = st.lock().unwrap();
+        s.authorized = false;
+        s.code_hash = None;
+    }
+    let (status, body) = post_tg(&env, &token, rc, json!({ "phone": "+989123456789" })).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(err_code(&body), "telegram_code_failed");
+    // Code sent → pending state stored (encrypted), masked phone.
+    st.lock().unwrap().code_hash = Some("hash-1".into());
+    let (status, body) = post_tg(&env, &token, rc, json!({ "phone": "+989123456789" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"phone_masked": "+********6789", "expires_in": 600})
+    );
+    assert_eq!(
+        setting_plain(&env, "telegram.pending_phone")
+            .await
+            .as_deref(),
+        Some("+989123456789")
+    );
+    assert_eq!(
+        setting_plain(&env, "telegram.pending_phone_code_hash")
+            .await
+            .as_deref(),
+        Some("hash-1")
+    );
+    assert_eq!(
+        setting_plain(&env, "telegram.pending_session")
+            .await
+            .as_deref(),
+        Some("1PRE-LOGIN-FAKE")
+    );
+
+    // Confirm with another phone → 422 code_expired_or_invalid.
+    let (status, body) = post_tg(
+        &env,
+        &token,
+        cc,
+        json!({ "phone": "+989000000000", "code": "12345" }),
+    )
+    .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(err_code(&body), "code_expired_or_invalid");
-    // Valid pending code, configured creds → still 503 (no MTProto).
-    let future = (Utc::now() + Duration::minutes(9)).to_rfc3339();
-    seed_setting(&env, "telegram.pending_expires_at", &future).await;
+    // 2FA account, no password → 422 password_required (on the pending session).
+    let (status, body) = post_tg(
+        &env,
+        &token,
+        cc,
+        json!({ "phone": "+989123456789", "code": "12345" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(err_code(&body), "password_required");
+    assert_eq!(
+        st.lock()
+            .unwrap()
+            .sessions_seen
+            .last()
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("1PRE-LOGIN-FAKE")
+    );
+    // Telegram says the code expired / is invalid → 422.
+    st.lock().unwrap().sign_in = "expired".into();
+    let (status, body) = post_tg(
+        &env,
+        &token,
+        cc,
+        json!({ "phone": "+989123456789", "code": "12345" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(err_code(&body), "code_expired_or_invalid");
+    st.lock().unwrap().sign_in = "invalid".into();
+    let (status, body) = post_tg(
+        &env,
+        &token,
+        cc,
+        json!({ "phone": "+989123456789", "code": "12345" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(err_code(&body), "bad_code");
+    // Correct 2FA password → connected; session stored, pending cleared.
+    st.lock().unwrap().sign_in = "password".into();
+    let (status, body) = post_tg(
+        &env,
+        &token,
+        cc,
+        json!({ "phone": "+989123456789", "code": "12345", "password": "pw-ok" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"connected": true, "phone_masked": "+********6789"})
+    );
+    assert_eq!(
+        setting_plain(&env, "telegram.session").await.as_deref(),
+        Some("1SIGNED-IN-FAKE")
+    );
+    assert_eq!(setting_plain(&env, "telegram.pending_phone").await, None);
     let (status, body) = env
         .call(authed(
+            req(Method::GET, "/api/v1/telegram/connect/status", None),
+            &token,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"connected": true, "phone_masked": "+********6789"})
+    );
+    // The audit never carries the session value.
+    let rows = env
+        .db
+        .fetch_all(
+            "SELECT new_values FROM audit_logs WHERE action = 'telegram.connect.confirm_code'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let nv: Value = rows[0].try_get("new_values").unwrap();
+    assert!(!nv.to_string().contains("SIGNED-IN"), "{nv}");
+    mtproto::reset_client_factory();
+}
+
+/// A mock Bot API: `sendMessage` answers message_id 4242,
+/// `deleteMessage` true; every call is recorded.
+async fn mock_bot_api() -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+) {
+    use axum::{extract::Path, routing::post, Json};
+    let calls: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>> = Default::default();
+    let c = calls.clone();
+    let app = Router::new().route(
+        "/{token}/{method}",
+        post(
+            move |Path((token, method)): Path<(String, String)>, Json(body): Json<Value>| {
+                let c = c.clone();
+                async move {
+                    assert_eq!(token, "botTEST-BOT-TOKEN");
+                    c.lock().unwrap().push((method.clone(), body));
+                    match method.as_str() {
+                        "sendMessage" => Json(json!({"ok": true, "result": {"message_id": 4242}})),
+                        _ => Json(json!({"ok": true, "result": true})),
+                    }
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), calls)
+}
+
+#[tokio::test]
+async fn telegram_send_pending_through_bot_api() {
+    let (base, calls) = mock_bot_api().await;
+    let mut config = test_config();
+    config.telegram_api_base = base;
+    let env = Env::sqlite_with(config).await;
+    let (_uid, token) = telegram_admin(&env, "tg-bot@example.com").await;
+    seed_setting(&env, "telegram.bot_token", "TEST-BOT-TOKEN").await;
+    let item_id = seed_library_item(&env).await;
+    let (status, _) = env
+        .call(authed(
             req(
-                Method::POST,
-                "/api/v1/telegram/connect/confirm-code",
-                Some(json!({ "phone": "+989123456789", "code": "12345" })),
+                Method::PUT,
+                "/api/v1/telegram/distribute/policies/library_item",
+                Some(json!({ "policy": "manual_approval", "target_channels": ["@chan1"] })),
             ),
             &token,
         ))
         .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(err_code(&body), "telegram_unavailable");
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = post_tg(
+        &env,
+        &token,
+        "/api/v1/telegram/distribute/publish",
+        json!({ "content_type": "library_item", "content_id": item_id.to_string() }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let published_id = body[0]["id"].as_str().unwrap().to_string();
+    // Approve → send_pending → Bot API sendMessage → sent.
+    let (status, body) = post_tg(
+        &env,
+        &token,
+        &format!("/api/v1/telegram/distribute/approve/{published_id}"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], json!("sent"));
+    assert_eq!(body["published_message_id"], json!(4242));
+    assert_eq!(body["error"], Value::Null);
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "sendMessage");
+        assert_eq!(calls[0].1["chat_id"], json!("@chan1"));
+        assert_eq!(
+            calls[0].1["link_preview_options"],
+            json!({"is_disabled": true})
+        );
+        assert!(calls[0].1["text"].as_str().unwrap().starts_with("📢 <b>"));
+    }
+    // Revoke → deleteMessage → deleted.
+    let (status, body) = post_tg(
+        &env,
+        &token,
+        &format!("/api/v1/telegram/distribute/revoke/{published_id}"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], json!("deleted"));
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls[1].0, "deleteMessage");
+    assert_eq!(calls[1].1["message_id"], json!(4242));
 }
 
 #[tokio::test]
@@ -1404,7 +1699,7 @@ async fn telegram_publish_flow() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], json!("pending"));
-    // Approve runs send_pending; without a bot runtime it fails honestly.
+    // Approve runs send_pending; with no bot token it fails honestly.
     let (status, body) = env
         .call(authed(
             req(

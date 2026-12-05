@@ -286,11 +286,6 @@ async fn sidecar_routes_answer_503_when_sidecar_unset() {
     let cases = [
         ("POST", "/api/v1/fatwa/ask", "fatwa_ask_unavailable"),
         (
-            "GET",
-            "/api/v1/finance/receipts/00000000-0000-0000-0000-000000000000",
-            "receipt_pdf_unavailable",
-        ),
-        (
             "POST",
             "/api/v1/quran/hifz/attempts/00000000-0000-0000-0000-000000000000/grade",
             "hifz_asr_unavailable",

@@ -20,8 +20,7 @@ each route against the real sidecar instead of a mock.
   not decode it. With no sidecar configured, the 503 below is
   returned *before* any auth check — the client learns the route is
   unavailable, not whether its token was valid.
-- **No retries.** Every one of these is a POST (except the receipt
-  GET) whose execution is not idempotent — a grade consumes an
+- **No retries.** Every one of these is a POST whose execution is not idempotent — a grade consumes an
   attempt, a transcribe/ask consumes AI quota, a fatwa ask starts an
   LLM run. A retry could double-charge or double-record. One attempt;
   on failure the honest 503 below.
@@ -72,7 +71,7 @@ each route against the real sidecar instead of a mock.
 | # | Route | Request (Python shape) | Response (Python shape) | Timeout | Body cap / over-cap | 503 code |
 |---|---|---|---|---|---|---|
 | 1 | `POST /api/v1/fatwa/ask` | JSON `AskIn`: `question` 1–4000 chars, optional `session_id` UUID, `locale` fa/ar/en (default fa), `top_k` 1–10 (default 5). `?stream=true` → SSE | `AskOut`: `session_id`, `answer`, `status` (`answered` \| `llm_unavailable` \| `no_sources`), `citations`, `ai_label`, `model`. SSE: the final event carries the full `AskOut`, then `[DONE]` | 300 s | 1 MB / 413 `request_too_large` | `fatwa_ask_unavailable` |
-| 2 | `GET /api/v1/finance/receipts/{donation_id}` | No body. Access: the donation owner or `finance.manage` (enforced by the sidecar) | Trilingual receipt PDF, `application/pdf`, `Content-Disposition: attachment` | 60 s | — (GET, no body) | `receipt_pdf_unavailable` |
+| 2 | ~~`GET /api/v1/finance/receipts/{donation_id}`~~ | **Native since ADR-191** — the receipt PDF is rendered by the Rust binary; this route is no longer forwarded. | — | — | — | — |
 | 3 | `POST /api/v1/quran/hifz/attempts/{attempt_id}/grade` | multipart: `surah` 1–114, `ayah` 1–286, `audio` file. Audio is transient, never stored | `HifzGradeOut`: `attempt_id`, `surah`, `ayah`, `word_index?`, `engine_used`, thresholds green ≥0.8 / amber 0.5–0.8, `timing_source` phoneme/dtw_fallback/none, `words`, counts | 300 s | 32 MB / 413 `hifz_audio_too_large` | `hifz_asr_unavailable` |
 | 4 | `POST /api/v1/quran/hifz/attempts/{attempt_id}/grade-word` | As #3 plus `word_index` ≥ 0 | `HifzGradeOut` (same shape) | 300 s | 32 MB / 413 `hifz_audio_too_large` | `hifz_asr_unavailable` |
 | 5 | `POST /api/v1/quran/hifz/tests/{test_id}/questions/{question_id}/answer` | multipart audio | `HifzTestAnswerOut`: `question_id`, `status`, `score?`, counts, `peek_count`, `raw_events` | 300 s | 32 MB / 413 `hifz_audio_too_large` | `hifz_asr_unavailable` |

@@ -116,9 +116,27 @@ pub fn local_base_dir(config: &Config) -> Result<PathBuf, ApiError> {
 }
 
 pub async fn put_object(config: &Config, key: &str, data: &[u8]) -> Result<(), ApiError> {
+    put_object_typed(config, key, data, "").await
+}
+
+/// `put_object(key, data, mime_type)` — S3/MinIO store the object with
+/// `Content-Type: mime_type`; an empty type falls back to
+/// `application/octet-stream` like minio-py. The local provider
+/// ignores it, like Python's `LocalStorageProvider`.
+pub async fn put_object_typed(
+    config: &Config,
+    key: &str,
+    data: &[u8],
+    mime_type: &str,
+) -> Result<(), ApiError> {
     match config.storage_provider.as_str() {
         "s3" | "minio" => {
-            let resp = s3_request(config, reqwest::Method::PUT, key, Some(data)).await?;
+            let ct = if mime_type.is_empty() {
+                "application/octet-stream"
+            } else {
+                mime_type
+            };
+            let resp = s3_request(config, reqwest::Method::PUT, key, Some(data), ct).await?;
             if resp.status().is_success() {
                 Ok(())
             } else {
@@ -143,7 +161,14 @@ pub async fn put_object(config: &Config, key: &str, data: &[u8]) -> Result<(), A
 pub async fn read_bytes(config: &Config, key: &str) -> Result<Vec<u8>, ApiError> {
     match config.storage_provider.as_str() {
         "s3" | "minio" => {
-            let resp = s3_request(config, reqwest::Method::GET, key, None).await?;
+            let resp = s3_request(
+                config,
+                reqwest::Method::GET,
+                key,
+                None,
+                "application/octet-stream",
+            )
+            .await?;
             if resp.status() == StatusCode::NOT_FOUND {
                 return Err(ApiError::not_found("not_found", "فایل یافت نشد"));
             }
@@ -250,6 +275,7 @@ async fn s3_request(
     method: reqwest::Method,
     key: &str,
     data: Option<&[u8]>,
+    content_type: &str,
 ) -> Result<reqwest::Response, ApiError> {
     let (amz_date, date_stamp) = sigv4::now_amz_date();
     let payload = data.unwrap_or(&[]);
@@ -270,7 +296,7 @@ async fn s3_request(
         .header("Authorization", auth)
         .header("x-amz-date", date)
         .header("x-amz-content-sha256", payload_hash)
-        .header("Content-Type", "application/octet-stream")
+        .header("Content-Type", content_type)
         .body(payload.to_vec())
         .send()
         .await
@@ -296,7 +322,14 @@ fn unknown_provider() -> ApiError {
 pub async fn delete_object(config: &Config, key: &str) -> Result<(), ApiError> {
     match config.storage_provider.as_str() {
         "s3" | "minio" => {
-            let resp = s3_request(config, reqwest::Method::DELETE, key, None).await?;
+            let resp = s3_request(
+                config,
+                reqwest::Method::DELETE,
+                key,
+                None,
+                "application/octet-stream",
+            )
+            .await?;
             if resp.status().is_success() {
                 Ok(())
             } else {

@@ -318,6 +318,53 @@ code, keys = redis_cli("--scan", "--pattern", "arq:in-progress:build-status-sync
 print(f"     cron in-progress keys: {keys.split() if keys else []}")
 code, logs = compose("logs", "--no-color", "worker")
 check("cron leader elected via pg_try_advisory_lock", "cron leader: acquired pg advisory lock" in logs, logs[-400:])
+# 10. receipt PDF, native in Rust (ADR-191): owner 200 %PDF, another user 403 ----
+st, me = call("GET", "/api/v1/users/me", token=access)
+owner_id = me.get("id")
+intent_id, donation_id = str(uuid.uuid4()), str(uuid.uuid4())
+sql = (
+    "INSERT INTO payment_intents (id, idempotency_key, amount, currency, donor_id, status, gateway, created_at) "
+    f"VALUES ('{intent_id}', 'e2e-{intent_id}', 1500000, 'IRR', '{owner_id}', 'succeeded', 'zarinpal', now()); "
+    "INSERT INTO donations (id, donor_id, payment_intent_id, gateway, gateway_reference, status, amount, currency, donor_name, created_at) "
+    f"VALUES ('{donation_id}', '{owner_id}', '{intent_id}', 'zarinpal', 'E2E-REF-{donation_id[:8]}', 'succeeded', 1500000, 'IRR', 'اهداکنندهٔ آزمایشی', now());"
+)
+code, out = compose("exec", "-T", "postgres", "psql", "-U", "maturidi", "-d", "maturidi", "-v", "ON_ERROR_STOP=1", "-c", sql)
+check("seed one donation owned by the smoke user", code == 0, out[-300:])
+st, body = call("GET", f"/api/v1/finance/receipts/{donation_id}", token=access)
+check("receipt PDF owner 200 %PDF (native)", st == 200 and str(body.get("_raw", "")).startswith("%PDF"),
+      f"{st} {str(body)[:200]}")
+other_email = f"e2e-other-{uuid.uuid4().hex[:8]}@example.com"
+call("POST", "/api/v1/auth/register", {"full_name": "E2E Other", "email": other_email,
+                                         "password": "correct-horse-battery-e2e", "accept_terms": True})
+st, ob = call("POST", "/api/v1/auth/login", {"identifier": other_email, "password": "correct-horse-battery-e2e"})
+other = ob.get("access_token")
+st, body = call("GET", f"/api/v1/finance/receipts/{donation_id}", token=other)
+check("receipt PDF other user 403", st == 403 and (body.get("error") or {}).get("code") == "forbidden",
+      f"{st} {str(body)[:200]}")
+
+# 11. Telegram publish on the Rust worker-telegram (ADR-192): no bot token ->
+#     send_pending marks the row failed ("bot unavailable or send failed").
+if item_id:
+    st, body = call("PUT", "/api/v1/telegram/distribute/policies/library_item",
+                    {"policy": "manual_approval", "target_channels": ["@e2e_smoke_channel"]}, token=admin)
+    check("telegram policy set 200", st == 200, f"{st} {body}")
+    st, body = call("POST", "/api/v1/telegram/distribute/publish",
+                    {"content_type": "library_item", "content_id": item_id}, token=admin)
+    check("telegram publish 200 pending + enqueued", st == 200 and isinstance(body, list) and body
+          and body[0].get("status") == "pending" and body[0].get("error") is None, f"{st} {str(body)[:300]}")
+    pub_id = body[0].get("id") if isinstance(body, list) and body else None
+    deadline = time.time() + int(os.environ["JOB_TIMEOUT"])
+    row = {}
+    while pub_id and time.time() < deadline:
+        st, log = call("GET", "/api/v1/telegram/distribute/log?content_type=library_item", token=admin)
+        row = next((r for r in (log.get("items") or []) if r.get("id") == pub_id), {})
+        if row.get("status") not in (None, "pending"):
+            break
+        time.sleep(2)
+    print(f"     telegram_published {pub_id}: {json.dumps(row, ensure_ascii=False)[:300]}")
+    check("publish without bot token ends failed on the Rust worker",
+          row.get("status") == "failed" and row.get("error") == "bot unavailable or send failed"
+          and row.get("retry_count") == 1, f"{row}")
 
 print()
 for n in NOTES:
