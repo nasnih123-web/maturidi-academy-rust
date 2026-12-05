@@ -6,7 +6,7 @@
 //!   paths, and honest failure when unset. No live key exists here;
 //!   a real delivery is a PR-4 staging proof.
 //! * Sidecar (ADR-159): a mock sidecar proves forward-on-success for
-//!   all 8 routes, honest 503s, per-route timeouts and body caps, and
+//!   all 7 sidecar routes, honest 503s, per-route timeouts and body caps, and
 //!   SSE streaming (first event arrives while the mock is still
 //!   holding the stream open).
 //! * Storage (ADR-162): SigV4 signatures are proven against an
@@ -534,7 +534,7 @@ async fn mock_sidecar_ok() -> (SocketAddr, Arc<AtomicUsize>) {
 }
 
 #[tokio::test]
-async fn sidecar_forwards_all_eight() {
+async fn sidecar_forwards_every_sidecar_route() {
     let (addr, hits) = mock_sidecar_ok().await;
     let mut config = test_config();
     config.sidecar_url = Some(format!("http://{addr}"));
@@ -544,7 +544,9 @@ async fn sidecar_forwards_all_eight() {
         assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
         assert_eq!(body["route"], json!(*path));
     }
-    assert_eq!(hits.load(Ordering::SeqCst), 8);
+    // Seven since P6: fatwa/ask is native now (ADR-194).
+    assert_eq!(hits.load(Ordering::SeqCst), SIDECAR_ROUTES.len());
+    assert_eq!(SIDECAR_ROUTES.len(), 7);
 }
 
 #[tokio::test]
