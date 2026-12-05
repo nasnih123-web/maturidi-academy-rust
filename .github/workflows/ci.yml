@@ -21,6 +21,8 @@ on:
 #   every binary would share the auth rate-limit counter and the suite
 #   would 429 itself.
 # - `docker`: the first-ever build of the repo Dockerfile.
+# - `embeddings-parity` (P5, ADR-193): the Rust local_model embeddings
+#   against the original's Python sentence-transformers provider.
 # - `alembic`: the locked Python migrations actually upgrade a real
 #   Postgres, and the Rust binary's /ready answers against that schema.
 # - `schema-migrated` (NOT a required check, ADR-170): the explicit
@@ -132,6 +134,13 @@ jobs:
         env:
           REDIS_URL: redis://127.0.0.1:6379/0
         run: cargo test --test wave9_pr2
+      - name: Rust ai worker against Redis (p6_ai, ADR-194)
+        # enqueue (API side) -> arq_worker::run("ai") -> ingestion run
+        # `done`. Only the worker tests of p6_ai: they are the ones
+        # that read REDIS_URL; the rest of the binary runs in `rust`.
+        env:
+          REDIS_URL: redis://127.0.0.1:6379/0
+        run: cargo test --test p6_ai -- worker_
 
   docker:
     # First-ever build of the repo Dockerfile (ADR-150). Builds exactly
@@ -166,6 +175,20 @@ jobs:
           [ "$ok" = 1 ] || { echo "/health never answered on PORT=$PORT" >&2; exit 1; }
           cat health.json
           grep -q '"status"[[:space:]]*:[[:space:]]*"ok"' health.json
+      - name: Embedding model baked in (sha256 = the pins in fetch-embedding-model.sh)
+        # P5 (ADR-193): EMBEDDING_MODEL_DIR is set in the image and holds
+        # exactly the pinned files; libstdc++ resolves for the binary.
+        run: |
+          set -euo pipefail
+          want_model=$(sed -n 's/^MODEL_SHA256="\(.*\)"$/\1/p' scripts/fetch-embedding-model.sh)
+          want_tok=$(sed -n 's/^TOKENIZER_SHA256="\(.*\)"$/\1/p' scripts/fetch-embedding-model.sh)
+          docker run --rm --entrypoint sh maturidi-api-rs:ci -c \
+            'echo "EMBEDDING_MODEL_DIR=$EMBEDDING_MODEL_DIR"; cd "$EMBEDDING_MODEL_DIR" && cat REVISION && sha256sum model.onnx tokenizer.json' | tee model-check.txt
+          grep -q "  model.onnx$" model-check.txt
+          grep -q "^$want_model  model.onnx$" model-check.txt
+          grep -q "^$want_tok  tokenizer.json$" model-check.txt
+          docker run --rm --entrypoint sh maturidi-api-rs:ci -c 'ldd ./maturidi-api-rs' | tee ldd.txt
+          if grep -q "not found" ldd.txt; then echo "unresolved shared library" >&2; exit 1; fi
       - name: APP_ENV=production with local storage must exit 1
         # ADR-162 boot validation, proven on the real image: a
         # production container on local disk refuses to start.
@@ -201,6 +224,71 @@ jobs:
         with:
           name: sbom
           path: sbom.spdx.json
+
+  embeddings-parity:
+    # P5 (ADR-193): the Rust local_model (ONNX Runtime + tokenizers on
+    # the pinned onnx/model.onnx + tokenizer.json) against the ORIGINAL
+    # repo's LocalModelEmbeddingProvider.embed (sentence-transformers +
+    # PyTorch at the same pinned revision). Per-text cosine > 0.999 on
+    # both the raw 384-dim vectors and the stored 256-dim (fit_dim)
+    # vectors; the worst is reported in the job summary.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the locked base (scripts/locked-base.env)
+        id: lb
+        run: |
+          set -euo pipefail
+          . scripts/locked-base.env
+          echo "commit=$LOCKED_COMMIT" >> "$GITHUB_OUTPUT"
+      - name: Check out the original repo at LOCKED_COMMIT (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: nasnih123-web/maturidi-academy
+          ref: ${{ steps.lb.outputs.commit }}
+          path: original
+      - name: Fetch the pinned model files (sha256-checked)
+        run: sh scripts/fetch-embedding-model.sh "$RUNNER_TEMP/model"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python reference (original LocalModelEmbeddingProvider)
+        # CPU torch wheel; sentence-transformers / pydantic / sqlalchemy
+        # pinned to the original's requirements.txt.
+        run: |
+          set -euo pipefail
+          req=original/apps/api/requirements.txt
+          pin() { grep -E "^$1(\[.*\])?==" "$req"; }
+          python -m pip install -q --upgrade pip
+          python -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -q "$(pin sentence-transformers)" "$(pin pydantic)" "$(pin pydantic-settings)" "$(pin 'sqlalchemy')"
+          PYTHONPATH=original/apps/api python scripts/embeddings-parity-ref.py "$RUNNER_TEMP/parity-ref.json"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+      - name: Rust vs Python parity (embeddings_parity)
+        env:
+          PARITY_REF: ${{ runner.temp }}/parity-ref.json
+          PARITY_REPORT: ${{ runner.temp }}/parity-report.json
+          PARITY_MIN_COSINE: "0.999"
+          EMBEDDING_MODEL_DIR: ${{ runner.temp }}/model
+        run: cargo test --release --test embeddings_parity -- --nocapture
+      - name: Parity report
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/parity-report.json" ]; then
+            cat "$RUNNER_TEMP/parity-report.json"
+            { echo '### embeddings parity (Rust ONNX vs Python sentence-transformers)'; echo '```json'; cat "$RUNNER_TEMP/parity-report.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload parity artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: embeddings-parity
+          path: |
+            ${{ runner.temp }}/parity-report.json
+            ${{ runner.temp }}/parity-ref.json
+          if-no-files-found: warn
 
   alembic:
     # Locked-base migration check (ADR-151, ADR-155 as amended by

@@ -1,6 +1,7 @@
 # docker-compose.yml — full local / CI stack: Rust API in front, the
 # original Python API as an internal sidecar, the original ARQ workers
-# behind the Rust job bridge (ADR-188/189).
+# behind the Rust job bridge (ADR-188/189) — except `ai`, whose
+# consumer is the Rust binary since P6 (ADR-194).
 #
 #   git clone https://github.com/nasnih123-web/maturidi-academy original
 #   git -C original checkout "$(. scripts/locked-base.env; echo $LOCKED_COMMIT)"
@@ -117,15 +118,30 @@ services:
   # registered function or cron at LOCKED_COMMIT (arq refuses to start
   # such a worker), so it is not run.
   #
-  # worker-ai: app/worker.py at LOCKED_COMMIT does not import
-  # app.modules.fatwa.ingestion, so `python -m app.worker ai` registers
-  # NO function and arq exits ("at least one function or cron_job must
-  # be registered") — an original-repo bug (ADR-189). Deployment-side
-  # workaround without touching the original: import the module (its
-  # @register_task("ai") runs), then the unmodified app.worker.main.
+  # worker-ai is the RUST consumer since P6 (ADR-194): the same image as
+  # `api`, command `./maturidi-api-rs worker ai`, reading the same arq
+  # Redis protocol the Rust job bridge writes (ADR-188) and running the
+  # native ingestion pipeline (jobs_ai.rs) with the image's baked-in
+  # local_model files. (The original's `python -m app.worker ai` at
+  # LOCKED_COMMIT registers no function at all — ADR-189 — which is no
+  # longer worked around here because Python no longer serves `ai`.)
   worker-ai:
-    <<: *python
-    command: ["python", "-c", "import app.modules.fatwa.ingestion; from app.worker import main; main(['ai'])"]
+    <<: *shared-env
+    image: maturidi-api-rs:compose
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      storage-init: { condition: service_completed_successfully }
+      api: { condition: service_started }
+    environment:
+      DATABASE_URL: "postgres://maturidi:${POSTGRES_PASSWORD:-compose-dummy-pg-password}@postgres:5432/maturidi"
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_LOCAL_DIR: /data/storage
+    command: ["./maturidi-api-rs", "worker", "ai"]
+    volumes:
+      - storage:/data/storage
   worker-media:
     # The media worker's startup gate (app/core/media_tools.py) needs
     # ffmpeg, tesseract, poppler and faster-whisper — all in the image.
