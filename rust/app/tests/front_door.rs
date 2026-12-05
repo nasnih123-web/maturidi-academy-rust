@@ -267,7 +267,9 @@ async fn openapi_json_lists_registered_routes() {
     // An unknown path is not a route.
     assert!(!paths.contains_key("/no/such/route"));
     // The generated spec covers every registered route+method combo:
-    // 440 pre-lift native + 5 new native + 8 sidecar + 18 projects = 471;
+    // 440 pre-lift native + 5 new native + 8 sidecar + 18 projects = 471
+    // (P3 moved the receipt PDF and P6 fatwa/ask from sidecar to
+    // native: same total);
     // + 15 children (original PR #205) + 1 library permanent delete
     // (original PR #195) = 487.
     let combos: usize = paths
@@ -283,8 +285,9 @@ async fn openapi_json_lists_registered_routes() {
 #[tokio::test]
 async fn sidecar_routes_answer_503_when_sidecar_unset() {
     let app = build_router(AppState::new(test_config()).await);
+    // The receipt PDF (P3, ADR-191) and fatwa/ask (P6, ADR-194) are
+    // native and no longer here.
     let cases = [
-        ("POST", "/api/v1/fatwa/ask", "fatwa_ask_unavailable"),
         (
             "POST",
             "/api/v1/quran/hifz/attempts/00000000-0000-0000-0000-000000000000/grade",

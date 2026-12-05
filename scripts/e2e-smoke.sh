@@ -2,7 +2,9 @@
 # scripts/e2e-smoke.sh — end-to-end smoke through the Rust API of the
 # docker-compose.yml stack (ADR-189). Every request goes to the Rust
 # binary (API_URL); the sidecar and the workers are reached only
-# through it. Exit 0 = every check passed; any failed check exits 1.
+# through it. Since P6 (ADR-194) fatwa/ask is native and the `ai` queue
+# is consumed by the Rust worker-ai; the ingestion run must reach
+# `done` with the real local_model, and the SSE ask is checked. Exit 0 = every check passed; any failed check exits 1.
 #
 #   docker compose up -d && bash scripts/e2e-smoke.sh
 #
@@ -118,13 +120,13 @@ check("library items 200", st == 200, f"{st} {str(body)[:300]}")
 st, body = call("GET", "/api/v1/quran/hifz/dashboard", token=access)
 check("hifz dashboard 200", st == 200, f"{st} {str(body)[:300]}")
 
-# 3. sidecar-forwarded route (LLM absent -> graceful, never 5xx) ----------------
+# 3. native fatwa/ask (P6, ADR-194) before any knowledge exists -> no_sources ----
 st, body = call("POST", "/api/v1/fatwa/ask",
                 {"question": "e2e smoke question about prayer times", "locale": "fa"},
                 token=access, timeout=320)
-print(f"     fatwa/ask via sidecar -> {st} {json.dumps(body, ensure_ascii=False)[:400]}")
-check("sidecar fatwa/ask reached sidecar and answered < 500",
-      0 < st < 500, f"{st} {body}")
+print(f"     fatwa/ask (native, empty KB) -> {st} {json.dumps(body, ensure_ascii=False)[:400]}")
+check("native fatwa/ask answered 200 (no_sources or a graceful status)",
+      st == 200 and body.get("status") in ("no_sources", "llm_unavailable"), f"{st} {body}")
 
 # 4. admin: seeded super_admin, 2FA enrolment, admin route ---------------------
 A_EMAIL, A_PW = os.environ["ADMIN_EMAIL"], os.environ["ADMIN_PASSWORD"]
@@ -145,7 +147,9 @@ if body.get("must_enroll_2fa"):
 st, body = call("GET", "/api/v1/admin/users", token=admin)
 check("admin /admin/users 200", st == 200, f"{st} {str(body)[:300]}")
 
-# 5. worker registrations (what each queue really serves) ------------------------
+# 5. worker registrations of the ORIGINAL (what each Python queue serves) -------
+#    `ai` is served by the Rust binary since P6 (ADR-194); the probe still
+#    records what the original would register, as a note.
 probe = ("import app.worker as w; from app.core.queues import worker_settings_for as s; "
          "import sys; q=sys.argv[1]; c=s(q); "
          "print(q, [f.__name__ for f in c['functions']], len(c['cron_jobs']))")
@@ -156,13 +160,22 @@ for q in ("ai", "media", "telegram", "notifications", "analytics", "critical"):
     if q == "ai" and "ingest_knowledge_run" not in out:
         NOTES.append("ORIGINAL BUG: `python -m app.worker ai` at LOCKED_COMMIT registers no "
                      "function (app/worker.py does not import app.modules.fatwa.ingestion); "
-                     "compose runs worker-ai with an import shim (ADR-189).")
+                     "the stack runs the Rust `ai` consumer instead (ADR-189/194).")
+code, out = compose("logs", "--no-color", "worker-ai")
+check("worker-ai is the Rust consumer (ingest_knowledge_run registered)",
+      "ingest_knowledge_run" in out and "queue=ai" in out, out[-600:])
 
-# 6. fatwa ingest -> ai worker ------------------------------------------------------
+# 6. fatwa ingest -> Rust ai worker (real local_model) -> approve -> ask + SSE -----
+st, body = call("PUT", "/api/v1/admin/settings",
+                {"settings": {"ai.embedding_provider": "local_model"}}, token=admin)
+check("admin settings: ai.embedding_provider = local_model", st == 200, f"{st} {body}")
+KB_TEXT = ("نماز جمعه در مذهب حنفی بر مرد آزاد، مقیم و سالم واجب است. "
+           "E2E smoke knowledge text about Friday prayer. ") * 6
 st, body = call("POST", "/api/v1/admin/fatwa/ingest",
                 {"source_type": "text",
-                 "payload": {"text": "E2E smoke knowledge text. " * 20, "title": "e2e"},
-                 "ai_scopes": ["fatwa"]},
+                 "payload": {"text": KB_TEXT, "title": "e2e"},
+                 "ai_scopes": ["fatwa"],
+                 "source_citation": {"title": "E2E Book", "page": 1}},
                 token=admin)
 check("fatwa ingest trigger 202", st == 202 and "run_id" in body, f"{st} {body}")
 run_id = body.get("run_id")
@@ -170,15 +183,63 @@ st, body = call("GET", f"/api/v1/admin/fatwa/ingest/{run_id}", token=admin)
 check("ingest run stats.enqueued = true (ARQ bridge)",
       st == 200 and (body.get("stats") or {}).get("enqueued") is True, f"{st} {body}")
 deadline = time.time() + int(os.environ["JOB_TIMEOUT"])
-status = None
+status, stats = None, {}
 while time.time() < deadline:
     st, body = call("GET", f"/api/v1/admin/fatwa/ingest/{run_id}", token=admin)
-    status = body.get("status")
+    status, stats = body.get("status"), body.get("stats") or {}
     if status in ("done", "failed"):
         break
     time.sleep(3)
-print(f"     ingestion run {run_id}: status={status} stats={json.dumps(body.get('stats'), ensure_ascii=False)[:400]}")
-check("ingestion run reached a terminal status via worker-ai", status in ("done", "failed"), f"status={status}")
+print(f"     ingestion run {run_id}: status={status} stats={json.dumps(stats, ensure_ascii=False)[:600]}")
+check("ingestion run reached done via the Rust worker-ai", status == "done", f"status={status} {stats}")
+embed = (stats.get("stages") or {}).get("embed") or {}
+check("ingestion embedded with the real local_model (image model files)",
+      embed.get("provider") == "local_model"
+      and embed.get("model") == "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+      and (embed.get("count") or 0) >= 1, f"{embed}")
+chunk_ids = ((stats.get("stages") or {}).get("index") or {}).get("chunk_ids") or []
+for cid in chunk_ids:  # workflow: draft -> in_review -> approved
+    for target in ("in_review", "approved"):
+        st, body = call("PATCH", f"/api/v1/admin/fatwa/chunks/{cid}/status",
+                        {"status": target}, token=admin)
+        check(f"chunk {cid[:8]} -> {target}", st == 200 and body.get("workflow_status") == target,
+              f"{st} {body}")
+st, body = call("POST", "/api/v1/fatwa/ask",
+                {"question": "حکم نماز جمعه در مذهب حنفی چیست؟", "locale": "fa", "top_k": 3},
+                token=access, timeout=120)
+print(f"     fatwa/ask (native, KB) -> {st} {json.dumps(body, ensure_ascii=False)[:400]}")
+cits = body.get("citations") or []
+check("native fatwa/ask retrieves the ingested chunk (llm_unavailable + citations)",
+      st == 200 and body.get("status") == "llm_unavailable" and len(cits) >= 1
+      and cits[0].get("chunk_id") in chunk_ids, f"{st} {body}")
+
+# SSE: ?stream=true — headers first, then the final event, then [DONE].
+req = urllib.request.Request(
+    API + "/api/v1/fatwa/ask?stream=true", method="POST",
+    data=json.dumps({"question": "نماز جمعه", "locale": "fa"}).encode(),
+    headers={"Content-Type": "application/json", "Accept": "text/event-stream",
+             "Authorization": f"Bearer {access}"})
+sse_status, sse_ct, sse_text = 0, "", ""
+try:
+    with opener.open(req, timeout=120) as r:
+        sse_status, sse_ct = r.status, r.headers.get("Content-Type", "")
+        sse_text = r.read().decode("utf-8", "replace")
+except Exception as e:  # noqa: BLE001
+    sse_text = repr(e)
+events = [blk[len("data: "):] for blk in sse_text.split("\n\n") if blk.startswith("data: ")]
+print(f"     fatwa/ask SSE -> {sse_status} {sse_ct} events={len(events)} {sse_text[:300]!r}")
+final = None
+for ev in events:
+    try:
+        obj = json.loads(ev)
+    except ValueError:
+        continue
+    if isinstance(obj, dict) and obj.get("type") == "final":
+        final = obj
+check("SSE fatwa/ask: 200 text/event-stream, final event, [DONE] last",
+      sse_status == 200 and sse_ct.startswith("text/event-stream") and final is not None
+      and final.get("status") == "llm_unavailable" and events and events[-1] == "[DONE]",
+      f"{sse_status} {sse_ct} {sse_text[:400]!r}")
 
 # 7. library upload (pdf) -> media worker (ocr_pdf) ---------------------------------
 pdf = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"

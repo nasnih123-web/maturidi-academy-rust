@@ -64,6 +64,7 @@ impl Env {
             .await
             .expect("sqlite connect");
         init_test_schema(&db).await.expect("test schema");
+        seed_embedding_provider_hash(&db).await;
         let state = AppState::with_db(test_config(), Some(db.clone()));
         Self { state, db }
     }
@@ -1930,6 +1931,7 @@ async fn wave6_pg_smoke_library() {
             .unwrap();
     }
     init_test_schema(&db).await.expect("test schema");
+    seed_embedding_provider_hash(&db).await;
     let state = AppState::with_db(test_config(), Some(db.clone()));
     let env = Env { state, db };
     let (_, admin_token) = admin_user(&env, "pg-admin@example.com").await;
@@ -3680,6 +3682,7 @@ async fn wave6_pg_smoke_lms() {
             .unwrap();
     }
     init_test_schema(&db).await.expect("pg test schema");
+    seed_embedding_provider_hash(&db).await;
     let state = AppState::with_db(test_config(), Some(db.clone()));
     let env = Env { state, db };
 
@@ -5362,6 +5365,7 @@ async fn wave6_pg_smoke_calc() {
             .unwrap();
     }
     init_test_schema(&db).await.expect("pg test schema");
+    seed_embedding_provider_hash(&db).await;
     let state = AppState::with_db(test_config(), Some(db.clone()));
     let env = Env { state, db };
 
@@ -5450,4 +5454,19 @@ async fn wave6_pg_smoke() {
     wave6_pg_smoke_library().await;
     wave6_pg_smoke_lms().await;
     wave6_pg_smoke_calc().await;
+}
+
+/// Python's test suite runs with `app_env == "dev"`, where an unset
+/// `ai.embedding_provider` resolves to `hash`; these tests run with
+/// `APP_ENV=test`, where the P5 resolution picks `local_model`
+/// (ADR-193). Pin the provider the Python tests effectively use.
+async fn seed_embedding_provider_hash(db: &maturidi_api_rs::Db) {
+    use maturidi_api_rs::IntoArg as _;
+    let envelope = maturidi_api_rs::encrypt_value(&test_config(), "\"hash\"");
+    db.execute(
+        "INSERT INTO platform_settings (key, value, encryption_key_version, updated_at) VALUES ('ai.embedding_provider', ?, 1, CURRENT_TIMESTAMP)",
+        &[envelope.into_arg()],
+    )
+    .await
+    .expect("seed ai.embedding_provider");
 }

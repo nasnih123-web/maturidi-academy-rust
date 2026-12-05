@@ -4,8 +4,10 @@
 //! - the domain-event dispatcher (the only one: the Python sidecar's is
 //!   parked), `DISPATCHER_POLL_INTERVAL` (default 1 s);
 //! - the arq-compatible consumers + cron scheduler for the queues in
-//!   `WORKER_QUEUES` (default `notifications,analytics`), crons on the
-//!   `pg_try_advisory_lock` leader only;
+//!   `WORKER_QUEUES` (default `notifications,analytics`; `telegram` and
+//!   `ai` may be added — compose runs those as their own
+//!   `worker <queue>` services), crons on the `pg_try_advisory_lock`
+//!   leader only;
 //! - the ws_tickets cleanup (hourly) and hifz retention (daily, first
 //!   pass dry-run) loops of the original API lifespan.
 //!
@@ -39,9 +41,11 @@ pub fn selected_queues(raw: Option<&str>) -> Result<Vec<QueueSpec>, String> {
         let spec = match name {
             "notifications" => arq_worker::NOTIFICATIONS,
             "analytics" => arq_worker::ANALYTICS,
+            "telegram" => arq_worker::TELEGRAM,
+            "ai" => arq_worker::AI,
             other => {
                 return Err(format!(
-                    "WORKER_QUEUES: unknown or non-Rust queue {other:?} (Rust runs notifications, analytics)"
+                    "WORKER_QUEUES: unknown or non-Rust queue {other:?} (Rust runs notifications, analytics, telegram, ai)"
                 ))
             }
         };
@@ -50,28 +54,6 @@ pub fn selected_queues(raw: Option<&str>) -> Result<Vec<QueueSpec>, String> {
         }
     }
     Ok(out)
-}
-
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut term =
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(s) => s,
-                Err(_) => {
-                    let _ = tokio::signal::ctrl_c().await;
-                    return;
-                }
-            };
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = tokio::signal::ctrl_c() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
 
 /// Run the worker until a shutdown signal. Returns the exit code.
@@ -131,13 +113,17 @@ pub async fn run(config: Config) -> i32 {
                     .unwrap_or_else(|_| reqwest::Client::new()),
                 github_api_base: crate::crons::GITHUB_API_BASE.to_string(),
             };
+            // Plain-function handlers (telegram, ai) take the AppState.
+            let state = crate::AppState::with_db(config.clone(), Some(db.clone()));
+            let registry = arq_worker::default_registry();
             for spec in queues {
-                let w = QueueWorker::new(spec, conn.clone(), ctx.clone(), leader.clone());
+                let w = QueueWorker::new(spec, conn.clone(), ctx.clone(), leader.clone())
+                    .with_jobs(state.clone(), registry.clone());
                 handles.push(tokio::spawn(w.run(stop_rx.clone())));
             }
         }
         (_, false) => tracing::warn!(
-            "arq consumer: no Redis (dev memory bus) — notifications/analytics jobs and crons are not run"
+            "arq consumer: no Redis (dev memory bus) — queued jobs and crons are not run"
         ),
     }
 
@@ -154,7 +140,7 @@ pub async fn run(config: Config) -> i32 {
     ));
 
     tracing::info!("maturidi-api-rs worker started (env={})", config.app_env);
-    shutdown_signal().await;
+    arq_worker::shutdown_signal().await;
     tracing::info!("worker: shutdown requested");
     let _ = stop_tx.send(true);
     ws_task.abort();
@@ -182,6 +168,10 @@ mod tests {
             vec!["analytics"]
         );
         assert!(selected_queues(Some("none")).unwrap().is_empty());
+        assert_eq!(
+            names(selected_queues(Some("telegram,ai")).unwrap()),
+            vec!["telegram", "ai"]
+        );
         assert!(selected_queues(Some("media")).is_err());
     }
 }

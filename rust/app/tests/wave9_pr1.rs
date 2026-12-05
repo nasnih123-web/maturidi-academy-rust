@@ -445,13 +445,13 @@ async fn preflight_404s() {
     assert_eq!(body["error"]["message"], json!("Not Found"));
 }
 
-/// All 7 sidecar-contract routes answer 503 with their route-specific
+/// All 6 sidecar-contract routes answer 503 with their route-specific
 /// code when SIDECAR_URL is unset (the default test config has none).
+/// (fatwa/ask is native since P6, ADR-194.)
 #[tokio::test]
 async fn preflight_sidecar_503s_when_unset() {
     let env = Env::sqlite().await;
-    let cases: [(&str, &str, &str, Option<Value>); 7] = [
-        ("POST", "/api/v1/fatwa/ask", "fatwa_ask_unavailable", Some(json!({"question": "hi"}))),
+    let cases: [(&str, &str, &str, Option<Value>); 6] = [
         ("POST", "/api/v1/quran/hifz/attempts/00000000-0000-0000-0000-000000000000/grade", "hifz_asr_unavailable", Some(json!({}))),
         ("POST", "/api/v1/quran/hifz/attempts/00000000-0000-0000-0000-000000000000/grade-word", "hifz_asr_unavailable", Some(json!({}))),
         ("POST", "/api/v1/quran/hifz/tests/00000000-0000-0000-0000-000000000000/questions/00000000-0000-0000-0000-000000000000/answer", "hifz_asr_unavailable", Some(json!({}))),
@@ -532,10 +532,10 @@ async fn wave9_pr1_pg_smoke() {
     let (status, body) = env
         .call(req(
             Method::POST,
-            "/api/v1/fatwa/ask",
+            "/api/v1/voice/ask",
             Some(json!({"question": "hi"})),
         ))
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(err_code(&body), "fatwa_ask_unavailable");
+    assert_eq!(err_code(&body), "voice_stt_unavailable");
 }

@@ -1,23 +1,31 @@
-//! ARQ-compatible job consumer + cron scheduler for the `notifications`
-//! and `analytics` queues (ADR-190). Replaces `python -m app.worker
-//! notifications|analytics`; the Redis keys, scores, TTLs and pickles
-//! are arq 0.28.0's (read from the released wheel), so a Python arq
-//! client or worker sharing the Redis sees the same state:
+//! The one ARQ-compatible consumer of the Rust binary (ADR-190, ADR-192,
+//! ADR-194; unified in the wave-1 integration): every Rust-served queue
+//! — `notifications` + `analytics` (crons), `telegram` and `ai` (plain
+//! functions) — runs on this module. It replaces `python -m app.worker
+//! <queue>`; the Redis keys, scores, TTLs and pickles are arq 0.28.0's
+//! (read from the released wheel), so a Python arq client or worker
+//! sharing the Redis sees the same state:
 //!
-//! - poll every 0.5 s: `ZRANGEBYSCORE <queue> -inf <now_ms> LIMIT 0 100`;
+//! - poll every 0.5 s: `ZRANGEBYSCORE <queue> -inf <now_ms> LIMIT 0
+//!   <queue_read_limit>` (`max(max_jobs * 5, 100)`), at most `max_jobs`
+//!   running at once (a semaphore);
 //! - claim: `arq:in-progress:<id>` must not exist and the job's score
 //!   must be due, then `PSETEX arq:in-progress:<id> <timeout+10 s> 1` —
 //!   arq does this with WATCH/MULTI; here one Lua script (atomic, and it
 //!   invalidates a concurrent Python WATCH the same way);
 //! - run: `MULTI GET arq:job:<id>; INCR arq:retry:<id>; EXPIRE … 88400`,
-//!   unpickle `{t,f,a,k,et}`, look the function up, enforce
-//!   `max_tries` (crons: 1) and `job_timeout` (120 s on both queues);
+//!   unpickle `{t,f,a,k,et}` ([`crate::pickle`], the only pickle codec),
+//!   look the function up — a cron of [`cron_specs`] or a job of the
+//!   [`Registry`] (`@register_task(queue)`: [`default_registry`] holds
+//!   `jobs_telegram` and `jobs_ai`) — enforce `max_tries` (crons: 1,
+//!   functions: the queue's) and `job_timeout`;
 //! - finish: crons keep `arq:in-progress:<id>` for 60 s
-//!   (`keep_cronjob_progress`), delete `arq:retry:`/`arq:job:`,
-//!   `ZREM arq:abort` + `ZREM <queue>`; crons keep no result
-//!   (`keep_result=0`); a job that cannot run (expired, unknown
-//!   function, bad pickle, max tries) gets an `arq:result:<id>` pickle
-//!   for 3600 s like `finish_failed_job`;
+//!   (`keep_cronjob_progress`) and keep no result (`keep_result=0`);
+//!   functions store `arq:result:<id>` (`{t,f,a,k,et,s,r,st,ft,q,id}`)
+//!   for 3600 s, success or raised exception; both delete
+//!   `arq:retry:`/`arq:job:` and `ZREM arq:abort` + `ZREM <queue>`; a
+//!   job that cannot run (expired, unknown function, bad pickle, max
+//!   tries) gets a `JobExecutionFailed` result like `finish_failed_job`;
 //! - health: `PSETEX <queue>:health-check 3601000 "<Mon-DD HH:MM:SS>
 //!   j_complete=… j_failed=… j_retried=… j_ongoing=… queued=…"` hourly;
 //! - crons: `next_cron` of `arq/cron.py` (second=0,
@@ -25,21 +33,29 @@
 //!   with `_job_id = "<name>:<unix_ms(next_run)>"` (unique) and
 //!   `_defer_until` while in the future. Only the leader schedules:
 //!   `pg_try_advisory_lock` on a dedicated Postgres session (SQLite =
-//!   single node, always leader). The job id still dedupes, as in arq.
+//!   single node, always leader). The job id still dedupes, as in arq;
+//! - shutdown (SIGTERM/SIGINT): stop polling, let running jobs finish
+//!   within their timeout.
+//!
+//! Entry points: [`run`] (`maturidi-api-rs worker <queue>`, one queue,
+//! consumer only) and `worker::run` (`maturidi-api-rs worker`, the full
+//! background runtime: dispatcher + `WORKER_QUEUES` + maintenance).
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{NaiveDateTime, Timelike, Utc};
 use redis::aio::ConnectionManager;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 
 use crate::db::Db;
 use crate::pickle::{self, Pv};
-use crate::Config;
+use crate::{AppState, Config};
 
 pub const JOB_KEY_PREFIX: &str = "arq:job:";
 pub const IN_PROGRESS_KEY_PREFIX: &str = "arq:in-progress:";
@@ -76,8 +92,202 @@ pub const ANALYTICS: QueueSpec = QueueSpec {
     max_tries: 3,
     job_timeout_s: 120,
 };
+pub const CRITICAL: QueueSpec = QueueSpec {
+    name: "critical",
+    max_jobs: 10,
+    max_tries: 5,
+    job_timeout_s: 300,
+};
+pub const AI: QueueSpec = QueueSpec {
+    name: "ai",
+    max_jobs: 2,
+    max_tries: 3,
+    job_timeout_s: 600,
+};
+pub const MEDIA: QueueSpec = QueueSpec {
+    name: "media",
+    max_jobs: 4,
+    max_tries: 3,
+    job_timeout_s: 1800,
+};
+pub const TELEGRAM: QueueSpec = QueueSpec {
+    name: "telegram",
+    max_jobs: 4,
+    max_tries: 5,
+    job_timeout_s: 300,
+};
 
-/// The cron functions the two queues register.
+impl QueueSpec {
+    /// `QUEUES[name]` — all six queues of `app/core/queues.py`.
+    pub fn for_queue(name: &str) -> Option<Self> {
+        [CRITICAL, AI, MEDIA, TELEGRAM, NOTIFICATIONS, ANALYTICS]
+            .into_iter()
+            .find(|q| q.name == name)
+    }
+
+    /// arq's `queue_read_limit` default: `max(max_jobs * 5, 100)`.
+    pub fn read_limit(&self) -> usize {
+        (self.max_jobs * 5).max(100)
+    }
+}
+
+// --- plain function jobs (`@register_task(queue)`) ------------------------------
+
+/// A decoded job: `function(*args, **kwargs)`.
+#[derive(Debug, Clone)]
+pub struct JobCall {
+    pub job_id: String,
+    pub job_try: i64,
+    pub function: String,
+    pub args: Vec<Value>,
+    pub kwargs: Map<String, Value>,
+    pub enqueue_time_ms: i64,
+}
+
+impl JobCall {
+    /// A keyword argument as a string (job kwargs are JSON-ish values).
+    pub fn kw_str(&self, key: &str) -> Result<String, JobError> {
+        match self.kwargs.get(key) {
+            Some(Value::String(s)) => Ok(s.clone()),
+            Some(other) => Ok(other.to_string()),
+            None => Err(JobError::new(
+                "TypeError",
+                format!(
+                    "{}() missing required keyword argument: '{key}'",
+                    self.function
+                ),
+            )),
+        }
+    }
+
+    pub fn kw_int(&self, key: &str) -> Result<i64, JobError> {
+        match self.kwargs.get(key) {
+            Some(Value::Number(n)) if n.as_i64().is_some() => Ok(n.as_i64().unwrap_or_default()),
+            Some(Value::String(s)) => s
+                .trim()
+                .parse()
+                .map_err(|_| JobError::new("TypeError", format!("{key} must be an int"))),
+            Some(_) => Err(JobError::new("TypeError", format!("{key} must be an int"))),
+            None => Err(JobError::new(
+                "TypeError",
+                format!(
+                    "{}() missing required keyword argument: '{key}'",
+                    self.function
+                ),
+            )),
+        }
+    }
+}
+
+/// A failed job: the Python exception class name and its message.
+#[derive(Debug, Clone)]
+pub struct JobError {
+    pub class: String,
+    pub message: String,
+}
+
+impl JobError {
+    pub fn new(class: &str, message: impl Into<String>) -> Self {
+        Self {
+            class: class.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for JobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.class, self.message)
+    }
+}
+
+impl From<crate::errors::ApiError> for JobError {
+    fn from(e: crate::errors::ApiError) -> Self {
+        JobError::new("APIError", e.to_string())
+    }
+}
+
+pub type JobFuture = Pin<Box<dyn Future<Output = Result<Value, JobError>> + Send>>;
+pub type JobHandler = Arc<dyn Fn(AppState, JobCall) -> JobFuture + Send + Sync>;
+
+/// Function name → handler, per queue (`register_task(queue)`).
+#[derive(Default, Clone)]
+pub struct Registry {
+    handlers: HashMap<(String, String), JobHandler>,
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `@register_task(queue)` for one function.
+    pub fn register<F, Fut>(&mut self, queue: &str, function: &str, f: F)
+    where
+        F: Fn(AppState, JobCall) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, JobError>> + Send + 'static,
+    {
+        let handler: JobHandler = Arc::new(move |s, c| Box::pin(f(s, c)));
+        self.handlers
+            .insert((queue.to_string(), function.to_string()), handler);
+    }
+
+    pub fn get(&self, queue: &str, function: &str) -> Option<JobHandler> {
+        self.handlers
+            .get(&(queue.to_string(), function.to_string()))
+            .cloned()
+    }
+
+    /// The plain functions registered for `queue`, sorted.
+    pub fn functions(&self, queue: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .handlers
+            .keys()
+            .filter(|(q, _)| q == queue)
+            .map(|(_, f)| f.clone())
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+/// `jobs_ai`'s registration hook ([`crate::jobs_ai::JobRegistrar`])
+/// lands in the same registry: its `JobError { kind, message }` becomes
+/// this module's `{ class, message }`.
+impl crate::jobs_ai::JobRegistrar for Registry {
+    fn register(&mut self, spec: crate::jobs_ai::JobSpec) {
+        let run = spec.run;
+        Registry::register(self, spec.queue, spec.name, move |state, call: JobCall| {
+            let fut = run(state, call.args, call.kwargs);
+            async move { fut.await.map_err(|e| JobError::new(&e.kind, e.message)) }
+        });
+    }
+}
+
+/// Every domain's registration hook: telegram (ADR-192) and ai
+/// (ADR-194). The notifications/analytics queues register crons only
+/// ([`cron_specs`]).
+pub fn default_registry() -> Registry {
+    let mut r = Registry::new();
+    crate::jobs_telegram::register(&mut r);
+    crate::jobs_ai::register(&mut r);
+    r
+}
+
+/// Everything `queue` serves: its crons and its plain functions, sorted
+/// (the registry probe; empty = arq refuses to start).
+pub fn queue_functions(queue: &str, registry: &Registry) -> Vec<String> {
+    let mut out: Vec<String> = cron_specs()
+        .into_iter()
+        .filter(|c| c.queue == queue)
+        .map(|c| c.name.to_string())
+        .collect();
+    out.extend(registry.functions(queue));
+    out.sort();
+    out
+}
+
+/// The cron functions the notifications/analytics queues register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CronFn {
     IslamicCalendarDaily,
@@ -297,6 +507,57 @@ pub fn value_to_pv(v: &Value) -> Pv {
     }
 }
 
+/// `pickle → JSON` for a job's args/kwargs (the handlers take JSON).
+/// Tuples/sets become arrays; an object becomes `{"__class__":
+/// "mod.Name", "args": [...]}`; bytes are decoded lossily.
+pub fn pv_to_value(v: &Pv) -> Value {
+    match v {
+        Pv::None => Value::Null,
+        Pv::Bool(b) => Value::Bool(*b),
+        Pv::Int(n) => Value::from(*n),
+        Pv::BigInt(_) => Value::String(v.repr()),
+        Pv::Float(f) => serde_json::Number::from_f64(*f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        Pv::Str(s) => Value::String(s.clone()),
+        Pv::Bytes(b) => Value::String(String::from_utf8_lossy(b).into_owned()),
+        Pv::Tuple(items) | Pv::List(items) | Pv::Set(items) => {
+            Value::Array(items.iter().map(pv_to_value).collect())
+        }
+        Pv::Dict(items) => Value::Object(
+            items
+                .iter()
+                .map(|(k, v)| {
+                    let key = k.as_str().map(str::to_string).unwrap_or_else(|| k.repr());
+                    (key, pv_to_value(v))
+                })
+                .collect(),
+        ),
+        Pv::Instance { module, name, args } => serde_json::json!({
+            "__class__": format!("{module}.{name}"),
+            "args": args.iter().map(pv_to_value).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+/// A raised job error as the pickled exception arq stores in `r`.
+fn job_exc(e: &JobError) -> Pv {
+    match e.class.as_str() {
+        k @ ("ValueError" | "TypeError" | "KeyError" | "RuntimeError" | "TimeoutError") => {
+            Pv::Instance {
+                module: "builtins".into(),
+                name: k.into(),
+                args: vec![Pv::str(e.message.clone())],
+            }
+        }
+        _ => Pv::Instance {
+            module: "builtins".into(),
+            name: "RuntimeError".into(),
+            args: vec![Pv::str(e.to_string())],
+        },
+    }
+}
+
 // --- the worker ---------------------------------------------------------------
 
 /// Shared dependencies of the cron functions.
@@ -334,6 +595,8 @@ pub struct QueueWorker {
     conn: ConnectionManager,
     ctx: JobCtx,
     functions: HashMap<&'static str, CronSpec>,
+    jobs: Registry,
+    state: Option<AppState>,
     sem: Arc<Semaphore>,
     counters: Arc<Counters>,
     leader: Arc<AtomicBool>,
@@ -377,6 +640,8 @@ impl QueueWorker {
             conn,
             ctx,
             functions,
+            jobs: Registry::new(),
+            state: None,
             sem: Arc::new(Semaphore::new(spec.max_jobs)),
             counters: Arc::new(Counters::default()),
             leader,
@@ -385,6 +650,25 @@ impl QueueWorker {
             // max(function timeouts or job_timeout) + 10 s
             in_progress_timeout_ms: (spec.job_timeout_s as i64 + 10) * 1000,
         }
+    }
+
+    /// Serve this queue's plain functions from `jobs` too (telegram,
+    /// ai); the handlers get `state`.
+    pub fn with_jobs(mut self, state: AppState, jobs: Registry) -> Self {
+        let names = jobs.functions(self.spec.name);
+        if !names.is_empty() {
+            tracing::info!(
+                queue = self.spec.name,
+                "plain functions: {} (max_jobs={}, max_tries={}, job_timeout={}s)",
+                names.join(", "),
+                self.spec.max_jobs,
+                self.spec.max_tries,
+                self.spec.job_timeout_s
+            );
+        }
+        self.jobs = jobs;
+        self.state = Some(state);
+        self
     }
 
     pub async fn run(mut self, mut stop: tokio::sync::watch::Receiver<bool>) {
@@ -415,7 +699,7 @@ impl QueueWorker {
                 .arg(now)
                 .arg("LIMIT")
                 .arg(0)
-                .arg(self.spec.max_jobs.max(1) * 5)
+                .arg(self.spec.read_limit())
                 .query_async(&mut self.conn)
                 .await?;
             for id in ids {
@@ -447,6 +731,8 @@ impl QueueWorker {
                     conn: self.conn.clone(),
                     ctx: self.ctx.clone(),
                     functions: self.functions.clone(),
+                    jobs: self.jobs.clone(),
+                    state: self.state.clone(),
                     counters: self.counters.clone(),
                 };
                 let counters = self.counters.clone();
@@ -549,7 +835,15 @@ struct JobRunner {
     conn: ConnectionManager,
     ctx: JobCtx,
     functions: HashMap<&'static str, CronSpec>,
+    jobs: Registry,
+    state: Option<AppState>,
     counters: Arc<Counters>,
+}
+
+/// What a job id resolves to.
+enum Target {
+    Cron(CronSpec),
+    Function(JobHandler, AppState),
 }
 
 impl JobRunner {
@@ -688,7 +982,14 @@ impl JobRunner {
             );
             return self.finish_failed_job(job_id, data).await;
         };
-        let Some(spec) = self.functions.get(function.as_str()).cloned() else {
+        let target = match self.functions.get(function.as_str()) {
+            Some(c) => Some(Target::Cron(c.clone())),
+            None => match (self.jobs.get(self.spec.name, &function), &self.state) {
+                (Some(h), Some(st)) => Some(Target::Function(h, st.clone())),
+                _ => None,
+            },
+        };
+        let Some(target) = target else {
             tracing::warn!("job {job_id}, function '{function}' not found");
             let data = fail(
                 &self,
@@ -705,9 +1006,12 @@ impl JobRunner {
             );
             return self.finish_failed_job(job_id, data).await;
         };
-        // Every registered function on these queues is a cron job.
-        let reference = function.clone();
-        let keep_in_progress = Some(KEEP_CRONJOB_PROGRESS_MS);
+        let is_cron = matches!(target, Target::Cron(_));
+        let reference = if is_cron {
+            function.clone()
+        } else {
+            format!("{job_id}:{function}")
+        };
         if let Some(t) = enqueue_try {
             if t > job_try {
                 job_try = t;
@@ -719,7 +1023,8 @@ impl JobRunner {
                     .await;
             }
         }
-        let max_tries = 1; // cron(max_tries=1)
+        // cron(max_tries=1); functions: the queue's WorkerSettings.
+        let max_tries = if is_cron { 1 } else { self.spec.max_tries };
         if job_try > max_tries {
             tracing::warn!(
                 "{:6.2}s ! {reference} max retries {max_tries} exceeded",
@@ -756,8 +1061,65 @@ impl JobRunner {
             "{:6.2}s → {reference}(){extra}",
             (start_ms - enqueue_ms) as f64 / 1000.0
         );
+        let timeout = Duration::from_secs(self.spec.job_timeout_s);
+        let spec = match target {
+            Target::Cron(spec) => spec,
+            Target::Function(handler, state) => {
+                let call = JobCall {
+                    job_id: job_id.to_string(),
+                    job_try,
+                    function: function.clone(),
+                    args: match pv_to_value(&args) {
+                        Value::Array(a) => a,
+                        _ => Vec::new(),
+                    },
+                    kwargs: match pv_to_value(&kwargs) {
+                        Value::Object(o) => o,
+                        _ => Map::new(),
+                    },
+                    enqueue_time_ms: enqueue_ms,
+                };
+                let outcome = tokio::time::timeout(timeout, handler(state, call)).await;
+                let elapsed = (timestamp_ms() - start_ms) as f64 / 1000.0;
+                let (success, result) = match outcome {
+                    Ok(Ok(v)) => {
+                        self.counters.complete.fetch_add(1, Ordering::Relaxed);
+                        let shown = v.to_string();
+                        let shown: String = shown.chars().take(300).collect();
+                        tracing::info!("{elapsed:6.2}s ← {reference} ● {shown}");
+                        (true, value_to_pv(&v))
+                    }
+                    Ok(Err(e)) => {
+                        self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!("{elapsed:6.2}s ! {reference} failed, {e}");
+                        (false, job_exc(&e))
+                    }
+                    Err(_) => {
+                        self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!("{elapsed:6.2}s ! {reference} failed, TimeoutError");
+                        (false, job_exc(&JobError::new("TimeoutError", "")))
+                    }
+                };
+                // keep_result=3600 s: finish_job with the result pickle.
+                let data = serialize_result(
+                    &function,
+                    &args,
+                    &kwargs,
+                    job_try,
+                    enqueue_ms,
+                    success,
+                    result,
+                    start_ms,
+                    timestamp_ms(),
+                    self.spec.name,
+                    job_id,
+                );
+                return self.finish_failed_job(job_id, data).await;
+            }
+        };
+        let keep_in_progress = Some(KEEP_CRONJOB_PROGRESS_MS);
         let outcome = tokio::time::timeout(
-            Duration::from_secs(self.spec.job_timeout_s),
+            timeout,
             run_cron_fn(&self.ctx, spec.func),
         )
         .await;
@@ -840,6 +1202,108 @@ pub async fn run_leader_election(
     if let Some(conn) = session {
         let _ = conn.close().await;
     }
+}
+
+// --- `maturidi-api-rs worker <queue>` -------------------------------------------
+
+/// SIGTERM / SIGINT.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(s) => s,
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                    return;
+                }
+            };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Consume one queue until SIGTERM/SIGINT (`maturidi-api-rs worker
+/// <queue>`, consumer only — no dispatcher, no maintenance loops; those
+/// are `worker::run`). Exit codes: 2 unknown queue, 1 nothing registered
+/// for the queue (arq: "at least one function or cron_job must be
+/// registered") or no database, 0 after a signal.
+pub async fn run(state: AppState, queue: &str) -> i32 {
+    run_until(state, queue, default_registry(), shutdown_signal()).await
+}
+
+/// [`run`] with an explicit registry and shutdown future (tests).
+pub async fn run_until<S>(state: AppState, queue: &str, registry: Registry, shutdown: S) -> i32
+where
+    S: Future<Output = ()>,
+{
+    let Some(spec) = QueueSpec::for_queue(queue) else {
+        eprintln!(
+            "unknown queue: {queue:?} (expected one of critical, ai, media, telegram, notifications, analytics)"
+        );
+        return 2;
+    };
+    let names = queue_functions(spec.name, &registry);
+    if names.is_empty() {
+        eprintln!("queue {queue}: at least one function or cron_job must be registered");
+        return 1;
+    }
+    let Some(db) = state.db.clone() else {
+        eprintln!("worker {queue}: DATABASE_URL is not set");
+        return 1;
+    };
+    let client = match redis::Client::open(state.config.redis_url.as_str()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("worker {queue}: bad REDIS_URL: {e}");
+            return 1;
+        }
+    };
+    let conn = loop {
+        match ConnectionManager::new(client.clone()).await {
+            Ok(c) => break c,
+            Err(e) => {
+                tracing::warn!("worker {queue}: redis not reachable ({e}); retrying in 1s");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    };
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let leader = Arc::new(AtomicBool::new(false));
+    let has_crons = cron_specs().iter().any(|c| c.queue == spec.name);
+    let election = has_crons.then(|| {
+        tokio::spawn(run_leader_election(
+            db.clone(),
+            state.config.database_url.clone(),
+            leader.clone(),
+            stop_rx.clone(),
+        ))
+    });
+    let ctx = JobCtx {
+        db,
+        config: state.config.clone(),
+        http: reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new()),
+        github_api_base: crate::crons::GITHUB_API_BASE.to_string(),
+    };
+    let worker = QueueWorker::new(spec, conn, ctx, leader).with_jobs(state, registry);
+    let consumer = tokio::spawn(worker.run(stop_rx));
+    shutdown.await;
+    tracing::info!("worker {queue}: shutdown requested");
+    let _ = stop_tx.send(true);
+    let _ = consumer.await;
+    if let Some(h) = election {
+        let _ = h.await;
+    }
+    0
 }
 
 #[cfg(test)]

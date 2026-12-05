@@ -1632,5 +1632,20 @@ pub async fn init_test_schema(db: &Db) -> Result<(), ApiError> {
         }
         db.execute(stmt, &[]).await?;
     }
+    // Postgres only (P5, ADR-193): the migrated schema's B-03 vector
+    // column (`embedding_vec vector(256)`, pgvector) and the pg_trgm
+    // extension, so the PG smokes exercise Backend A retrieval. Kept out
+    // of TEST_SCHEMA itself, which is shared with SQLite.
+    if matches!(db, Db::Pg(_)) {
+        db.execute("CREATE EXTENSION IF NOT EXISTS vector", &[])
+            .await?;
+        db.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm", &[])
+            .await?;
+        db.execute(
+            "ALTER TABLE fiqh_knowledge_chunks ADD COLUMN IF NOT EXISTS embedding_vec vector(256)",
+            &[],
+        )
+        .await?;
+    }
     Ok(())
 }

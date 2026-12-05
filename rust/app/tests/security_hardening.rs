@@ -575,7 +575,7 @@ async fn mock_sidecar() -> (SocketAddr, Captured) {
     let captured: Captured = Arc::new(Mutex::new(None));
     let cap = captured.clone();
     let app = Router::new().route(
-        "/api/v1/fatwa/ask",
+        "/api/v1/voice/ask",
         post(move |request: Request<Body>| {
             let cap = cap.clone();
             async move {
@@ -601,7 +601,7 @@ async fn mock_sidecar() -> (SocketAddr, Captured) {
 fn hostile_sidecar_request(peer: [u8; 4]) -> Request<Body> {
     let mut request = req_from(
         Method::POST,
-        "/api/v1/fatwa/ask",
+        "/api/v1/voice/ask",
         Some(json!({"question": "hi"})),
         peer,
     );

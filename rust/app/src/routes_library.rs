@@ -38,9 +38,7 @@ use crate::{
     audit::{emit_event, log_audit},
     authn::{authenticate, client_ip, require_permission, AuthCtx},
     db::{new_id, utc_now, Arg, Db, DynRow, IntoArg},
-    embeddings::{
-        hash_embed, resolve_provider, AI_SCOPES, HASH_MODEL, HASH_PROVIDER, PROJECTION_ID,
-    },
+    embeddings::AI_SCOPES,
     errors::{ApiError, ApiResult},
     library_visibility::{is_privileged, public_where, signed_url, SIGNED_PURPOSE_LIBRARY},
     settings::get_setting,
@@ -1582,164 +1580,6 @@ fn lexical_rank(query: &str, item: &FullItem) -> (f64, Vec<String>) {
     matched.sort();
     matched.dedup();
     (score, matched)
-}
-
-/// `ingestion.normalize_text` — whitespace-only normalization (not
-/// the diacritic-stripping `embeddings.normalize_text`).
-fn ingestion_normalize(raw: &str) -> String {
-    let step = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = String::with_capacity(step.len());
-    let mut in_space = false;
-    for c in step.chars() {
-        if c == ' ' || c == '\t' {
-            if !in_space {
-                out.push(' ');
-                in_space = true;
-            }
-        } else {
-            in_space = false;
-            out.push(c);
-        }
-    }
-    let mut out2 = String::with_capacity(out.len());
-    let mut nl_run = 0;
-    for c in out.chars() {
-        if c == '\n' {
-            nl_run += 1;
-            if nl_run <= 2 {
-                out2.push('\n');
-            }
-        } else {
-            nl_run = 0;
-            out2.push(c);
-        }
-    }
-    out2.trim().to_string()
-}
-
-/// `re.split(r"\n\s*\n", text)` — split on blank-line runs.
-fn split_paragraphs(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut parts: Vec<String> = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\n' {
-            let mut j = i;
-            let mut newlines = 0;
-            while j < chars.len() && matches!(chars[j], '\n' | ' ' | '\t' | '\x0b' | '\x0c') {
-                if chars[j] == '\n' {
-                    newlines += 1;
-                }
-                j += 1;
-            }
-            if newlines >= 2 {
-                parts.push(chars[start..i].iter().collect());
-                i = j;
-                start = j;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    parts.push(chars[start..].iter().collect());
-    parts
-}
-
-/// `re.split(r"(?<=[.!?؟。])\s+", p)` — split after a sentence-ender
-/// followed by whitespace (Rust `regex` has no lookbehind).
-fn split_sentences(p: &str) -> Vec<String> {
-    let chars: Vec<char> = p.chars().collect();
-    let mut out: Vec<String> = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i < chars.len() {
-        if matches!(chars[i], '.' | '!' | '?' | '؟' | '。')
-            && i + 1 < chars.len()
-            && chars[i + 1].is_whitespace()
-        {
-            out.push(chars[start..=i].iter().collect());
-            let mut j = i + 1;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
-            }
-            start = j;
-            i = j;
-            continue;
-        }
-        i += 1;
-    }
-    if start < chars.len() {
-        out.push(chars[start..].iter().collect());
-    }
-    out
-}
-
-/// `fatwa.embeddings.chunk_text_paragraphs` — paragraph accumulation
-/// to ~500 words, 50-word overlap, 20-word minimum.
-fn chunk_text_paragraphs(text: &str) -> Vec<String> {
-    if text.trim().is_empty() {
-        return vec![];
-    }
-    let paragraphs: Vec<String> = split_paragraphs(text)
-        .into_iter()
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
-    let mut units: Vec<String> = Vec::new();
-    for p in &paragraphs {
-        let words = p.split_whitespace().count();
-        if words <= 500 {
-            units.push(p.clone());
-        } else {
-            let sentences = split_sentences(p);
-            let mut buf: Vec<String> = Vec::new();
-            for s in sentences {
-                buf.push(s);
-                let total: usize = buf.iter().map(|x| x.split_whitespace().count()).sum();
-                if total >= 500 {
-                    units.push(buf.join(" "));
-                    buf = Vec::new();
-                }
-            }
-            if !buf.is_empty() {
-                units.push(buf.join(" "));
-            }
-        }
-    }
-    let mut chunks: Vec<String> = Vec::new();
-    let mut current: Vec<String> = Vec::new();
-    let mut current_words = 0usize;
-    for u in &units {
-        let w = u.split_whitespace().count();
-        if !current.is_empty() && current_words + w > 500 {
-            let text_chunk = current.join("\n\n");
-            if text_chunk.split_whitespace().count() >= 20 {
-                chunks.push(text_chunk.clone());
-            }
-            let words: Vec<&str> = text_chunk.split_whitespace().collect();
-            let tail = if words.len() > 50 {
-                &words[words.len() - 50..]
-            } else {
-                &words[..]
-            };
-            current = if tail.is_empty() {
-                vec![]
-            } else {
-                vec![tail.join(" ")]
-            };
-            current_words = tail.len();
-        }
-        current.push(u.clone());
-        current_words += w;
-    }
-    if !current.is_empty() {
-        let text_chunk = current.join("\n\n");
-        if text_chunk.split_whitespace().count() >= 20 {
-            chunks.push(text_chunk);
-        }
-    }
-    chunks
 }
 
 /// `service._indexable_text` — fa/ar/en title + description, then
@@ -3329,30 +3169,16 @@ pub async fn revert_version(
     ))
 }
 
-/// `fatwa.ingestion.run_ingestion` for a library item — normalize,
-/// paragraph-chunk, hash-embed, insert draft chunks, mark the run done.
-/// (No ARQ, no pgvector: `embedding_vec` is never named — ADR-030.)
+/// `fatwa.ingestion.run_ingestion` for a library item — the shared
+/// pipeline in `jobs_ai` (resolved embedding provider, `embedding_vec`
+/// on Postgres, failure → run `failed` + its chunks removed).
 async fn run_library_ingestion(
     state: &AppState,
-    db: &Db,
     run_id: Uuid,
     item: &FullItem,
     text: &str,
     scopes: &[String],
 ) -> ApiResult<Vec<String>> {
-    db.execute(
-        "UPDATE ingestion_runs SET status = 'running', started_at = ? WHERE id = ?",
-        &[utc_now().into_arg(), run_id.into_arg()],
-    )
-    .await?;
-    let normalized = ingestion_normalize(text);
-    resolve_provider(state).await?;
-    let chunks = chunk_text_paragraphs(&normalized);
-    let source_ref = json!({
-        "type": "library_item",
-        "id": item.id.to_string(),
-        "version": item.version.to_string(),
-    });
     let citation = json!({
         "fa": item.title.get("fa").cloned().unwrap_or(Value::Null),
         "ar": item.title.get("ar").cloned().unwrap_or(Value::Null),
@@ -3361,48 +3187,32 @@ async fn run_library_ingestion(
         "library_item_id": item.id.to_string(),
         "kind": item.kind,
     });
-    let mut chunk_ids: Vec<String> = Vec::new();
-    let now = utc_now();
-    for chunk_text in &chunks {
-        let vector = hash_embed(chunk_text);
-        let chunk_id = new_id();
-        db.execute(
-            "INSERT INTO fiqh_knowledge_chunks (id, chunk_text, embedding, \
-             embedding_provider, embedding_model, embedding_projection, source_type, \
-             source_ref, source_library_item_ref, source_citation, topic_category, \
-             madhab_scope, workflow_status, approved_by, ai_scopes, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, 'ingested', ?, NULL, ?, NULL, NULL, 'draft', NULL, ?, ?, ?)",
-            &[
-                chunk_id.into_arg(),
-                chunk_text.clone().into_arg(),
-                Value::Array(vector.iter().map(|v| json!(v)).collect()).into_arg(),
-                HASH_PROVIDER.into_arg(),
-                HASH_MODEL.into_arg(),
-                PROJECTION_ID.into_arg(),
-                source_ref.clone().into_arg(),
-                citation.clone().into_arg(),
-                Value::Array(scopes.iter().map(|s| Value::String(s.clone())).collect()).into_arg(),
-                now.into_arg(),
-                now.into_arg(),
-            ],
-        )
-        .await?;
-        chunk_ids.push(chunk_id.to_string());
-    }
-    let stats = json!({"stages": {
-        "extract": {"chars": text.chars().count()},
-        "normalize": {"chars": normalized.chars().count()},
-        "provenance": source_ref,
-        "chunk": {"count": chunks.len()},
-        "embed": {"provider": HASH_PROVIDER, "model": HASH_MODEL, "count": chunks.len()},
-        "index": {"chunk_ids": chunk_ids},
-    }});
-    db.execute(
-        "UPDATE ingestion_runs SET status = 'done', stats = ?, finished_at = ? WHERE id = ?",
-        &[stats.into_arg(), utc_now().into_arg(), run_id.into_arg()],
-    )
-    .await?;
-    Ok(chunk_ids)
+    let params = crate::jobs_ai::IngestParams {
+        source_type: "library_item".to_string(),
+        payload: json!({
+            "text": text,
+            "source_id": item.id.to_string(),
+            "source_version": item.version.to_string(),
+        }),
+        topic_category: None,
+        madhab_scope: None,
+        ai_scopes: scopes.to_vec(),
+        source_citation: Some(citation),
+    };
+    let stats = crate::jobs_ai::run_ingestion(state, run_id, &params)
+        .await
+        .map_err(|e| {
+            tracing::error!("library index-ai ingestion failed: {e}");
+            ApiError::internal()
+        })?;
+    Ok(stats["stages"]["index"]["chunk_ids"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 /// `POST /api/v1/admin/library/items/{item_id}/index-ai` — explicit AI
@@ -3470,24 +3280,9 @@ pub async fn index_ai(
         ],
     )
     .await?;
-    let chunk_ids = match run_library_ingestion(&state, db, run_id, &item, &text, &scopes).await {
-        Ok(ids) => ids,
-        Err(e) => {
-            // Python's except path: the run is marked failed and the
-            // error re-raised (partial draft chunks are dropped there;
-            // here the failure happens before any chunk is written).
-            db.execute(
-                "UPDATE ingestion_runs SET status = 'failed', stats = ?, finished_at = ? WHERE id = ?",
-                &[
-                    json!({"error": format!("{}: {}", e.code, e.message)}).into_arg(),
-                    utc_now().into_arg(),
-                    run_id.into_arg(),
-                ],
-            )
-            .await?;
-            return Err(e);
-        }
-    };
+    // Python's except path (run failed + its chunks dropped) lives in
+    // `run_ingestion`; the error re-raises as a 500.
+    let chunk_ids = run_library_ingestion(&state, run_id, &item, &text, &scopes).await?;
 
     let mut approved_count = 0;
     for cid in &chunk_ids {

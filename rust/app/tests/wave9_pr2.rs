@@ -375,7 +375,8 @@ async fn wave9_pr2_arq_bridge_enqueue() {
 /// clears the job keys; an unknown function finishes as failed.
 #[tokio::test]
 async fn wave9_pr2_rust_worker_consumes_telegram_queue() {
-    use maturidi_api_rs::arq_worker::{default_registry, pickle, QueueSettings, Worker};
+    use maturidi_api_rs::arq_worker::{self, default_registry};
+    use maturidi_api_rs::pickle::{self, Pv};
     use maturidi_api_rs::jobs::{enqueue, ArqArg};
     use maturidi_api_rs::IntoArg;
     let Some(url) = redis_url() else {
@@ -416,12 +417,6 @@ async fn wave9_pr2_rust_worker_consumes_telegram_queue() {
         .await
         .expect("enqueued");
 
-    let worker = Worker::new(
-        state.clone(),
-        QueueSettings::for_queue("telegram").unwrap(),
-        default_registry(),
-    )
-    .expect("worker");
     let mut conn = redis_conn(&url).await;
     let probe_url = url.clone();
     let (probe_job, probe_bogus) = (job_id.clone(), bogus_id.clone());
@@ -444,9 +439,13 @@ async fn wave9_pr2_rust_worker_consumes_telegram_queue() {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     };
-    tokio::time::timeout(std::time::Duration::from_secs(30), worker.run(shutdown))
-        .await
-        .expect("worker finished");
+    let code = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        arq_worker::run_until(state.clone(), "telegram", default_registry(), shutdown),
+    )
+    .await
+    .expect("worker finished");
+    assert_eq!(code, 0);
 
     // send_pending ran: unknown content → failed / content not found.
     let row = db
@@ -469,11 +468,20 @@ async fn wave9_pr2_rust_worker_consumes_telegram_queue() {
         .await
         .expect("result");
     let result = pickle::loads(&raw).expect("result pickle");
-    assert_eq!(result["s"], serde_json::json!(true));
-    assert_eq!(result["f"], serde_json::json!("telegram_publish_message"));
-    assert_eq!(result["q"], serde_json::json!("telegram"));
-    assert_eq!(result["r"]["status"], serde_json::json!("failed"));
-    assert_eq!(result["t"], serde_json::json!(1));
+    assert!(matches!(result.get("s"), Some(Pv::Bool(true))), "{result:?}");
+    assert_eq!(
+        result.get("f").and_then(Pv::as_str),
+        Some("telegram_publish_message")
+    );
+    assert_eq!(result.get("q").and_then(Pv::as_str), Some("telegram"));
+    assert_eq!(
+        result
+            .get("r")
+            .and_then(|r| r.get("status"))
+            .and_then(Pv::as_str),
+        Some("failed")
+    );
+    assert_eq!(result.get("t").and_then(Pv::as_i64), Some(1));
     for key in [
         format!("arq:job:{job_id}"),
         format!("arq:in-progress:{job_id}"),

@@ -49,16 +49,18 @@ pub mod crons;
 mod crypto;
 mod db;
 pub mod dispatcher;
-mod embeddings;
+pub mod embeddings;
 mod errors;
 mod hifz_logic;
 mod hifz_mutashabihat;
 mod hijri;
 pub mod http_layers;
 pub mod jobs;
+pub mod jobs_ai;
 pub mod jobs_telegram;
 mod jwt;
 mod library_visibility;
+pub mod llm;
 mod localized;
 pub mod mail;
 pub mod mail_templates;
@@ -80,6 +82,7 @@ mod routes_calculators;
 mod routes_children;
 mod routes_content;
 mod routes_fatwa;
+mod routes_fatwa_ask;
 mod routes_finance;
 mod routes_hifz;
 mod routes_home;
@@ -2167,15 +2170,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/openapi.json", get(routes_lift::openapi_handler))
         .route("/static/{*path}", get(routes_lift::static_file))
         .route("/ws/events", get(routes_lift::ws_events))
-        // The 8 sidecar routes (ADR-159): the router's 2 MB default
-        // body limit is disabled so the forwarder's own caps govern
-        // (fatwa 1 MB → 413 `request_too_large`, audio 32 MB →
-        // 413 `hifz_audio_too_large` / 422 `audio_too_large`) and the
-        // client gets the proper envelope code instead of a bare 413.
-        .route(
-            "/api/v1/fatwa/ask",
-            post(routes_lift::sidecar_fatwa_ask).layer(DefaultBodyLimit::disable()),
-        )
+        // `POST /api/v1/fatwa/ask` (+ SSE) is native since P6
+        // (ADR-194, routes_fatwa_ask) — it left the sidecar contract.
+        .route("/api/v1/fatwa/ask", post(routes_fatwa_ask::ask))
+        // The remaining sidecar routes (ADR-159): the router's 2 MB
+        // default body limit is disabled so the forwarder's own caps
+        // govern (audio 32 MB → 413 `hifz_audio_too_large` / 422
+        // `audio_too_large`) and the client gets the proper envelope
+        // code instead of a bare 413.
         .route(
             "/api/v1/finance/receipts/{donation_id}",
             get(routes_finance::receipt_pdf),
