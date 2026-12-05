@@ -115,21 +115,78 @@ pub fn detect_kind(file_name: Option<&str>, mime_type: Option<&str>) -> Option<&
     None
 }
 
-/// `_title_for` — first non-empty text line (200 chars), else the file
-/// name, else `Telegram message <id>`.
-pub fn title_for(msg: &MtMessage) -> String {
-    if let Some(text) = msg.text.as_deref().filter(|t| !t.is_empty()) {
-        if let Some(first) = text.trim().lines().next() {
-            let first = first.trim();
-            if !first.is_empty() {
-                return first.chars().take(200).collect();
+/// Python `str.isspace` for one character (`str.strip()` with no
+/// argument): Unicode `White_Space` plus the C0 separators
+/// U+001C..U+001F, which Python also counts.
+fn py_isspace(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// Python `str.splitlines()` (no `keepends`): splits on `\n`, `\r`,
+/// `\r\n`, `\v`, `\f`, U+001C..U+001E, U+0085, U+2028, U+2029; an
+/// empty string has no lines.
+fn py_splitlines(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let brk = matches!(
+            c,
+            '\n' | '\r'
+                | '\u{0b}'
+                | '\u{0c}'
+                | '\u{1c}'
+                | '\u{1d}'
+                | '\u{1e}'
+                | '\u{85}'
+                | '\u{2028}'
+                | '\u{2029}'
+        );
+        if brk {
+            out.push(&s[start..i]);
+            let mut end = i + c.len_utf8();
+            if c == '\r' {
+                if let Some(&(j, '\n')) = it.peek() {
+                    it.next();
+                    end = j + 1;
+                }
             }
+            start = end;
+        }
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+/// `_title_for` — first line of the stripped text (200 chars) when it
+/// is non-empty after stripping, else the file name, else
+/// `Telegram message <id>`. Python `str.strip`/`splitlines` semantics;
+/// a text that is all whitespace makes Python's
+/// `"".splitlines()[0]` raise `IndexError`, which aborts the whole
+/// import (it is outside `_process_message`'s try) — `Err` here.
+pub fn title_for(msg: &MtMessage) -> Result<String, ApiError> {
+    if let Some(text) = msg.text.as_deref().filter(|t| !t.is_empty()) {
+        let Some(first) = py_splitlines(text.trim_matches(py_isspace))
+            .first()
+            .copied()
+        else {
+            tracing::error!(
+                "telegram import: IndexError in _title_for for message {} (whitespace-only text)",
+                msg.id
+            );
+            return Err(ApiError::internal());
+        };
+        let first = first.trim_matches(py_isspace);
+        if !first.is_empty() {
+            return Ok(first.chars().take(200).collect());
         }
     }
     if let Some(name) = msg.file_name.as_deref().filter(|n| !n.is_empty()) {
-        return name.chars().take(200).collect();
+        return Ok(name.chars().take(200).collect());
     }
-    format!("Telegram message {}", msg.id)
+    Ok(format!("Telegram message {}", msg.id))
 }
 
 fn mt_to_api(e: MtError) -> ApiError {
@@ -271,7 +328,7 @@ pub async fn run_import(
                 actor_id,
                 &mut imported,
             )
-            .await;
+            .await?;
             if let Some(slot) = stats.iter_mut().find(|(k, _)| *k == outcome) {
                 slot.1 += 1;
             }
@@ -324,25 +381,25 @@ async fn process_message(
     msg: &MtMessage,
     actor_id: Uuid,
     imported: &mut HashSet<(String, i64)>,
-) -> &'static str {
+) -> Result<&'static str, ApiError> {
     if imported.contains(&(channel.to_string(), msg.id)) {
-        return "duplicate";
+        return Ok("duplicate");
     }
     if !msg.has_media {
-        return "no_media";
+        return Ok("no_media");
     }
     let Some(kind) = detect_kind(msg.file_name.as_deref(), msg.mime_type.as_deref()) else {
-        return "unsupported_kind";
+        return Ok("unsupported_kind");
     };
     let content = match client.download_media_bytes(msg).await {
         Ok(c) => c,
         Err(e) => {
             tracing::error!("telegram media download failed for {}: {e}", msg.id);
-            return "download_failed";
+            return Ok("download_failed");
         }
     };
     if content.is_empty() {
-        return "download_failed";
+        return Ok("download_failed");
     }
     let mut filename = msg
         .file_name
@@ -358,9 +415,9 @@ async fn process_message(
         filename.push_str(guess);
     }
     if validate_upload_content(kind, Some(&filename), &content).is_err() {
-        return "rejected_security";
+        return Ok("rejected_security");
     }
-    let title = title_for(msg);
+    let title = title_for(msg)?;
     match create_imported_item(
         state,
         db,
@@ -383,11 +440,11 @@ async fn process_message(
     {
         Ok(_) => {
             imported.insert((channel.to_string(), msg.id));
-            "imported"
+            Ok("imported")
         }
         Err(e) => {
             tracing::error!("telegram import: create_item failed for {}: {e}", msg.id);
-            "failed"
+            Ok("failed")
         }
     }
 }
@@ -417,10 +474,20 @@ mod tests {
             raw: None,
             media_bytes: None,
         };
-        assert_eq!(title_for(&m), "first line");
+        assert_eq!(title_for(&m).unwrap(), "first line");
+        // Python splitlines also breaks on \r, \x0b, U+2028 …
+        m.text = Some("\u{1f} alpha\rbeta".into());
+        assert_eq!(title_for(&m).unwrap(), "alpha");
+        m.text = Some("a\u{2028}b".into());
+        assert_eq!(title_for(&m).unwrap(), "a");
+        // … and an all-whitespace text raises IndexError in Python.
+        m.text = Some(" \n\t ".into());
+        assert!(title_for(&m).is_err());
+        m.text = Some(String::new());
+        assert_eq!(title_for(&m).unwrap(), "f.pdf");
         m.text = None;
-        assert_eq!(title_for(&m), "f.pdf");
+        assert_eq!(title_for(&m).unwrap(), "f.pdf");
         m.file_name = None;
-        assert_eq!(title_for(&m), "Telegram message 7");
+        assert_eq!(title_for(&m).unwrap(), "Telegram message 7");
     }
 }

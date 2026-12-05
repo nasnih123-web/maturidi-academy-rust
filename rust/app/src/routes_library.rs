@@ -44,7 +44,7 @@ use crate::{
     errors::{ApiError, ApiResult},
     library_visibility::{is_privileged, public_where, signed_url, SIGNED_PURPOSE_LIBRARY},
     settings::get_setting,
-    storage::{put_object, read_bytes, verify_download_sig},
+    storage::{put_object, put_object_typed, read_bytes, verify_download_sig},
     upload_scan::{scan_upload, ScanAudit},
     validate::{decode_cursor, encode_cursor, parse_body, parse_path_uuid, parse_query, query_int},
     video_links::{
@@ -2149,7 +2149,7 @@ async fn create_upload_item_with(
     }
     let (ext, mime) = validate_upload(&meta.kind, filename.as_deref(), &content)?;
     let media_key = format!("library/{}/{}{}", meta.kind, Uuid::new_v4().simple(), ext);
-    put_object(&state.config, &media_key, &content).await?;
+    put_object_typed(&state.config, &media_key, &content, &mime).await?;
     let mut cover_key: Option<String> = None;
     if let Some((cover_bytes, cover_filename)) = &cover {
         let (cext, _) = validate_cover(cover_filename.as_deref(), cover_bytes)?;
@@ -2892,7 +2892,7 @@ async fn update_item_inner(
     if let Some((content, filename)) = new_content {
         let (ext, mime) = validate_upload(&item.kind, filename.as_deref(), &content)?;
         let media_key = format!("library/{}/{}{}", item.kind, Uuid::new_v4().simple(), ext);
-        put_object(&state.config, &media_key, &content).await?;
+        put_object_typed(&state.config, &media_key, &content, &mime).await?;
         item.media_key = Some(media_key);
         item.external_url = None;
         item.file_size_bytes = Some(content.len() as i32);

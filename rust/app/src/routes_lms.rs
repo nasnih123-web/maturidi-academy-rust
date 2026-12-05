@@ -535,7 +535,7 @@ async fn maybe_issue_certificate(
         ApiError::internal()
     })?;
     let key = format!("certificates/{code}.pdf");
-    crate::storage::put_object(config, &key, &pdf_bytes).await?;
+    crate::storage::put_object_typed(config, &key, &pdf_bytes, "application/pdf").await?;
     db.execute(
         "INSERT INTO certificates (id, user_id, course_id, code, issued_at, pdf_storage_ref, locale) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",
