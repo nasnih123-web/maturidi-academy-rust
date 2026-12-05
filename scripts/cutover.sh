@@ -86,7 +86,9 @@
 #     ADR-045 (subtitles sidecar), ADR-051 (scanner), ADR-053
 #     (library media sidecar), ADR-061 (certificate PDF sidecar),
 #     ADR-078 (ZarinPal/IDPay live), ADR-114/115/116 (telegram),
-#     ADR-125 (ARQ/dispatcher stays Python), ADR-133 (proxy removed;
+#     ADR-125 (ARQ stays Python — narrowed by ADR-190: the Rust
+#     `worker` is the sole dispatcher and serves notifications/analytics),
+#     ADR-133 (proxy removed;
 #     ORIGIN_URL deleted), ADR-134 (sidecar contract, SIDECAR_URL),
 #     ADR-135 (/ws/events native), ADR-136 (/metrics native),
 #     ADR-137 (/api/v1/health native), ADR-148 (Wave 9 PR-1
@@ -615,6 +617,54 @@ PYEOF
     fi
 fi
 
+say ""
+say "Step 3b — Rust worker liveness (ADR-190, read-only GET of the arq health-check keys)"
+if [ "$DRY_RUN" -eq 1 ]; then
+    say "  [dry-run] Would GET notifications:health-check and analytics:health-check from"
+    say "  [dry-run]   REDIS_URL. The Rust \`maturidi-api-rs worker\` writes them in arq's format"
+    say "  [dry-run]   (TTL ~1 h). Missing = the worker is not running (DEGRADED): the"
+    say "  [dry-run]   domain-event dispatcher and the notifications/analytics crons live there."
+elif is_unset "${REDIS_URL:-}"; then
+    info "Skipping worker liveness — REDIS_URL is not set (see Step 1)"
+else
+    for Q in notifications analytics; do
+        HC=""
+        if command -v redis-cli >/dev/null 2>&1; then
+            HC="$(redis-cli -u "$REDIS_URL" --raw GET "${Q}:health-check" 2>/dev/null || true)"
+        elif command -v python3 >/dev/null 2>&1; then
+            HC="$(python3 - "$REDIS_URL" "${Q}:health-check" <<'PYEOF' 2>/dev/null || true
+import socket, sys
+from urllib.parse import urlparse
+u = urlparse(sys.argv[1]); key = sys.argv[2].encode()
+s = socket.create_connection((u.hostname or "localhost", u.port or 6379), timeout=5)
+f = s.makefile("rb")
+def cmd(*parts):
+    s.sendall(b"*%d\r\n" % len(parts) + b"".join(b"$%d\r\n%s\r\n" % (len(p), p) for p in parts))
+    line = f.readline()
+    if line.startswith(b"$"):
+        n = int(line[1:])
+        return None if n < 0 else f.read(n + 2)[:-2]
+    if line.startswith(b"-"):
+        sys.exit(1)
+    return line
+if u.password:
+    cmd(b"AUTH", u.password.encode())
+db = (u.path or "/0").lstrip("/") or "0"
+if db != "0":
+    cmd(b"SELECT", db.encode())
+v = cmd(b"GET", key)
+if v:
+    sys.stdout.write(v.decode("utf-8", "replace"))
+PYEOF
+)"
+        fi
+        case "$HC" in
+            *j_complete=*) ok "Rust worker health-check for queue ${Q}: ${HC}" ;;
+            *) degraded "No ${Q}:health-check key in Redis — the Rust worker (\`maturidi-api-rs worker\`, ADR-190) is not running or not serving ${Q}. The domain-event dispatcher and the ${Q} crons live there; start the \`worker\` service (README §6)." ;;
+        esac
+    done
+fi
+
 # ==================================================== Step 4: schema check
 say ""
 say "Step 4 — Schema check (the Rust binary has NO migrations)"
@@ -671,8 +721,8 @@ else
         else
             ok "All ${CORE_TABLES} core tables exist (counted: $(printf '%s' "$CORE_TABLES" | wc -w) tables)"
         fi
-        # Outbox drain state — the dispatcher (Python, ADR-125) is the only
-        # consumer. Pending rows with an old age mean the dispatcher is not
+        # Outbox drain state — the dispatcher (the Rust `worker`, ADR-190)
+        # is the only consumer. Pending rows with an old age mean the dispatcher is not
         # draining; failed rows are the dead-letter pile.
         PENDING="$(psql "$DATABASE_URL" -tA -c "SELECT count(*) FROM domain_events WHERE processed_at IS NULL AND failed_at IS NULL" 2>/dev/null || echo "?")"
         OLDEST="$(psql "$DATABASE_URL" -tA -c "SELECT COALESCE(EXTRACT(EPOCH FROM (now() - min(created_at)))::bigint, 0) FROM domain_events WHERE processed_at IS NULL AND failed_at IS NULL" 2>/dev/null || echo "?")"
@@ -680,7 +730,7 @@ else
         info "Outbox: $PENDING pending events, oldest pending ${OLDEST}s, $DEAD dead-lettered"
         if [ "$PENDING" != "?" ] && [ "$PENDING" -gt 0 ] 2>/dev/null; then
             if [ "$OLDEST" != "?" ] && [ "$OLDEST" -gt 300 ] 2>/dev/null; then
-                warn "Outbox has $PENDING pending events, oldest ${OLDEST}s old — the Python dispatcher may not be draining (ADR-125). Check the dispatcher/worker service before cutover."
+                warn "Outbox has $PENDING pending events, oldest ${OLDEST}s old — the dispatcher in the Rust \`worker\` service may not be draining (ADR-190). Check that service (and that the sidecar runs with its dispatcher parked) before cutover."
             else
                 info "Outbox pending events are fresh (< 300s old) — dispatcher looks alive."
             fi
@@ -793,12 +843,12 @@ if [ "$DRY_RUN" -eq 1 ]; then
     say "  [dry-run]                   sends still degrade to failed without a bot token, ADR-115)."
     say "  [dry-run]   resend-api:     https://api.resend.com (any HTTP response; DOWN counts"
     say "  [dry-run]                   only when RESEND_API_KEY is set, ADR-158)."
-    say "  [dry-run]   ARQ workers (critical/ai/media/telegram/notifications/analytics),"
+    say "  [dry-run]   ARQ workers (Python: ai/media/telegram; Rust \`worker\`: notifications/analytics),"
     say "  [dry-run]   the subtitle worker, certificate renderer and media pipeline"
     say "  [dry-run]   have NO HTTP endpoint: they are checked via the DB queue counts"
     say "  [dry-run]   in Step 4 + the Railway dashboard/services list (see README §6)."
-    say "  [dry-run]   The dispatcher runs INSIDE the Python sidecar API process"
-    say "  [dry-run]   (ADR-125), not as a separate service."
+    say "  [dry-run]   The dispatcher runs in the Rust \`worker\` service (ADR-190); the"
+    say "  [dry-run]   sidecar must run with its own dispatcher parked (scripts/sidecar-park.py)."
     say "  [dry-run]   /ws/events is native on the Rust binary (ADR-135) and cannot be"
     say "  [dry-run]   probed with curl — manual check with a real WS client (README §7)."
 else
@@ -862,9 +912,11 @@ else
     say ""
     say "  Workers with NO HTTP endpoint (verify in the Railway dashboard / service logs —"
     say "  see README §6). DB queue counts from Step 4 are the only in-script signal:"
-    say "    - dispatcher (ADR-125): runs INSIDE the Python sidecar API process"
-    say "      (lifespan task); it consumes domain_events outbox rows. Check the"
-    say "      sidecar service is running and the pending count in Step 4 is draining."
+    say "    - dispatcher (ADR-190): runs in the Rust \`worker\` service (./maturidi-api-rs"
+    say "      worker); it consumes domain_events outbox rows. Step 3b reads its arq"
+    say "      health-check keys and Step 4 the pending count. The sidecar must run"
+    say "      through scripts/sidecar-park.py (its log says 'sidecar-park: parked"
+    say "      app.core.dispatcher.run_dispatcher') — never two dispatchers."
     say "      (The Rust binary's own WS poller only READS domain_events for its"
     say "      native /ws/events clients; it never marks rows processed.)"
     say "    - worker-ai (ADR-022/103): consumes ingestion_runs queued rows."
@@ -872,9 +924,10 @@ else
     say "      transcript/OCR pending rows (faster-whisper + ffmpeg + tesseract)."
     say "    - certificate renderer (ADR-061): consumes certificates with"
     say "      pdf_storage_ref IS NULL (reportlab + Arabic fonts)."
-    say "    - worker-telegram / worker-notifications / worker-analytics (ADR-116/125):"
-    say "      consume their ARQ queues; nothing in the DB proves they are running —"
-    say "      check Railway service status + logs."
+    say "    - worker-telegram (ADR-116/125): consumes its ARQ queue; nothing in the"
+    say "      DB proves it is running — check Railway service status + logs."
+    say "    - notifications / analytics: served by the Rust \`worker\` (ADR-190), not"
+    say "      by Python workers — do not run worker-notifications / worker-analytics."
     say "    - /ws/events (ADR-135, native on the Rust binary) cannot be probed with"
     say "      curl: open a real WS client against RUST_API_URL with a ws-ticket"
     say "      (POST /api/v1/auth/ws-ticket) — see README §7."

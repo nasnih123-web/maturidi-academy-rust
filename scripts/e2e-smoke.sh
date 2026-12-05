@@ -216,6 +216,109 @@ if item_id:
     st, body = call("POST", f"/api/v1/admin/library/items/{item_id}/reprocess", {"job": "ocr"}, token=admin)
     check("library reprocess 200", st == 200, f"{st} {str(body)[:300]}")
 
+# 9. P2 background runtime (ADR-190) ---------------------------------------------
+#    The Rust `worker` is the sole dispatcher and serves notifications/analytics.
+def psql(sql):
+    return compose("exec", "-T", "postgres", "psql", "-U", "maturidi", "-d", "maturidi",
+                   "-tA", "-c", sql)
+
+
+def redis_cli(*args):
+    return compose("exec", "-T", "redis", "redis-cli", "--raw", *args)
+
+
+code, services = compose("ps", "--services", "--status", "running")
+running = set(services.split())
+check("rust worker service is running", "worker" in running, services)
+check("no python worker-notifications / worker-analytics",
+      not ({"worker-notifications", "worker-analytics"} & running), services)
+code, logs = compose("logs", "--no-color", "sidecar")
+check("python dispatcher parked on the sidecar",
+      "parked app.core.dispatcher.run_dispatcher" in logs, logs[-400:])
+check("sidecar never started its own dispatcher", "event dispatcher started" not in logs,
+      "the sidecar logged 'event dispatcher started'")
+
+# A live PUBLISH captured on maturidi:events must be exactly what CPython's
+# json.dumps(serialize_event(row), ensure_ascii=False) gives for the stored row.
+sub = subprocess.Popen(COMPOSE + ["exec", "-T", "redis", "redis-cli", "--raw", "SUBSCRIBE", "maturidi:events"],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+time.sleep(2)
+email2 = f"e2e-p2-{uuid.uuid4().hex[:10]}@compose.invalid"
+st, body = call("POST", "/api/v1/auth/register",
+                {"full_name": "E2E P2", "email": email2, "password": pw, "accept_terms": True})
+check("register 201 (second user)", st in (200, 201), f"{st} {str(body)[:200]}")
+st, body = call("POST", "/api/v1/auth/login", {"identifier": email2, "password": pw})
+check("login emits a session event for the dispatcher (200)", st == 200, f"{st} {str(body)[:200]}")
+message = None
+deadline = time.time() + 30
+import select
+while time.time() < deadline and message is None:
+    r, _, _ = select.select([sub.stdout], [], [], 1.0)
+    if not r:
+        continue
+    line = sub.stdout.readline().rstrip("\n")
+    if line.startswith("{\"event_id\": "):
+        message = line
+sub.kill()
+check("a domain event was PUBLISHed on maturidi:events", message is not None, "no message within 30 s")
+if message:
+    m = json.loads(message)
+    check("published bytes == CPython json.dumps(json.loads(bytes), ensure_ascii=False)",
+          json.dumps(m, ensure_ascii=False) == message, message[:300])
+    eid = m.get("event_id", "")
+    code, row = psql("SELECT json_build_object('event_type', event_type, 'aggregate_type', aggregate_type, "
+                     "'aggregate_id', aggregate_id, 'schema_version', schema_version, "
+                     "'source_client', source_client, 'created_at', "
+                     "to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US'))::text "
+                     f"FROM domain_events WHERE event_id = '{eid}'")
+    code2, payload_text = psql(f"SELECT payload::text FROM domain_events WHERE event_id = '{eid}'")
+    try:
+        import datetime as _dt
+        r = json.loads(row)
+        created = _dt.datetime.fromisoformat(r["created_at"]).replace(tzinfo=_dt.timezone.utc)
+        expected = json.dumps({
+            "event_id": eid, "event_type": r["event_type"], "aggregate_type": r["aggregate_type"],
+            "aggregate_id": r["aggregate_id"], "payload": json.loads(payload_text),
+            "schema_version": r["schema_version"], "source_client": r["source_client"],
+            "created_at": created.isoformat(),
+        }, ensure_ascii=False)
+        check("PUBLISH payload is byte-identical to the Python dispatcher's serialize_event",
+              expected == message, f"\n  rust:   {message[:400]}\n  python: {expected[:400]}")
+    except Exception as e:  # noqa: BLE001
+        check("PUBLISH payload is byte-identical to the Python dispatcher's serialize_event", False,
+              f"{e!r} row={row[:200]} payload={payload_text[:200]}")
+
+deadline = time.time() + 60
+pending = "?"
+while time.time() < deadline:
+    code, pending = psql("SELECT count(*) FROM domain_events WHERE processed_at IS NULL AND failed_at IS NULL")
+    if pending.strip() == "0":
+        break
+    time.sleep(2)
+check("outbox drained by the rust dispatcher (no pending events)", pending.strip() == "0", f"pending={pending}")
+code, claimed = psql("SELECT count(*) FROM domain_events WHERE claimed_by IS NOT NULL")
+check("no claim left behind", claimed.strip() == "0", f"claimed={claimed}")
+code, dead = psql("SELECT count(*) FROM domain_events WHERE failed_at IS NOT NULL")
+check("no dead-lettered event", dead.strip() == "0", f"dead={dead}")
+
+for q in ("notifications", "analytics"):
+    code, hc = redis_cli("GET", f"{q}:health-check")
+    check(f"arq health-check key written for {q} (rust worker)", "j_complete=" in hc, hc[:200])
+
+# build-status-sync runs every even minute on `analytics`: wait for one run.
+deadline = time.time() + 180
+ran = False
+while time.time() < deadline and not ran:
+    code, logs = compose("logs", "--no-color", "worker")
+    ran = "← build-status-sync ●" in logs
+    if not ran:
+        time.sleep(5)
+check("cron build-status-sync ran on the rust worker (arq job, leader)", ran, logs[-600:])
+code, keys = redis_cli("--scan", "--pattern", "arq:in-progress:build-status-sync:*")
+print(f"     cron in-progress keys: {keys.split() if keys else []}")
+code, logs = compose("logs", "--no-color", "worker")
+check("cron leader elected via pg_try_advisory_lock", "cron leader: acquired pg advisory lock" in logs, logs[-400:])
+
 print()
 for n in NOTES:
     print("NOTE " + n)
