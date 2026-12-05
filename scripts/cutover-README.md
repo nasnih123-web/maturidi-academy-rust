@@ -59,13 +59,15 @@ bash scripts/cutover.sh --env-file /path/to/new-project.env
 │  │ Rust API       │─SIDECAR──▶ │ Python sidecar   │             │
 │  │ maturidi-api-rs│  _URL      │ API (اصل، تصویر  │             │
 │  │ /health /ready │  (فقط ۸    │ apps/api) +      │             │
-│  │ + همهٔ روت‌های  │  مسیر)     │ dispatcher داخل  │             │
-│  │  native (۴۶۳)  │            │ همان پروسه       │             │
-│  └────────────────┘            └────────┬─────────┘             │
-│        ▲                               │ ARQ queues            │
-│        │                               ▼                       │
-│        │              workers: critical / ai / media /         │
-│        │              telegram / notifications / analytics     │
+│  │ + همهٔ روت‌های  │  مسیر)     │ (dispatcher و ۳  │             │
+│  │  native (۴۶۳)  │            │ حلقهٔ دیگر park) │             │
+│  └────────────────┘            └──────────────────┘             │
+│  ┌────────────────┐   ARQ queues (همان کلیدهای arq در Redis)   │
+│  │ Rust worker    │   Python workers: ai / media / telegram     │
+│  │ `… worker`     │   Rust worker: notifications / analytics    │
+│  │ dispatcher +   │   + تنها dispatcher رویدادها + cronها       │
+│  │ crons (ADR-190)│     (ADR-190)                               │
+│  └────────────────┘                                             │
 │        └─ web / CRM (بعداً؛ فعلاً به API زنده وصل‌اند و        │
 │           تا دستور صریح کاربر به API جدید وصل نمی‌شوند)         │
 └─────────────────────────────────────────────────────────────────┘
@@ -82,7 +84,7 @@ bash scripts/cutover.sh --env-file /path/to/new-project.env
 - `POST /api/v1/voice/transcribe` و `/voice/ask` — بدون STT در باینری راست (ADR-046 ← ADR-134)
 - `GET /api/v1/finance/receipts/{id}` — رندر PDF رسید (ADR-076 ← ADR-134)
 - **بومی روی باینری راست (دیگر سایدکار نیستند):** ‏`GET /api/v1/health` (‏`media_tools` صادقانه همه-unavailable، ADR-137)، ‏`GET /metrics` (متریک‌های Prometheus بومی، ADR-136)، ‏`GET /ws/events` (وب‌سوکت بومی Axum، ADR-135)
-- صف‌های ARQ و dispatcher — فقط Python (ADR-125)؛ ‏dispatcher داخل lifespan همان API Python بالا می‌آید (`apps/api/app/main.py` → `start_realtime` از `app/core/dispatcher.py`)، پس سرویس جدا برای dispatcher لازم نیست. (پولر WS خودِ باینری راست فقط `domain_events` را **می‌خواند** و ردیفی را processed علامت نمی‌زند — با dispatcher تداخلی ندارد.)
+- صف‌های ARQ ‏`ai`، ‏`media`، ‏`telegram` — هنوز فقط Python (ADR-125/188). **از P2 (ADR-190):** ‏dispatcher رویدادها، صف‌های `notifications` و `analytics` (سه cron: ‏`islamic-calendar-daily`، ‏`task-due-soon`، ‏`build-status-sync`)، پاک‌سازی ws_tickets، نگه‌داشت hifz، و flush شمارندهٔ ویجت به Rust منتقل شده‌اند: سرویس جدای `worker` با همان تصویر Rust (`./maturidi-api-rs worker`)، و flush ویجت داخل خودِ API راست. **dispatcher باید فقط یکی باشد:** سایدکار Python باید با `scripts/sidecar-park.py` بالا بیاید تا dispatcher و سه حلقهٔ دیگرِ lifespan آن park شوند (listener باس Redis روشن می‌ماند).
 - تولید زیرنویس (faster-whisper + ffmpeg + LLM)، ترنسکریپت/OCR کتابخانه، رندر PDF گواهی، ingest — همه فقط «pending» علامت می‌زنند و `enqueued: false` برمی‌گردانند تا وقتی ورکر Python روی همان DB کارشان را بکند (ADR-022/045/053/061/103).
 
 ## ۲. ترتیب استقرار (به همین ترتیب؛ هیچ قدمی را جابه‌جا نکنید)
@@ -92,7 +94,7 @@ bash scripts/cutover.sh --env-file /path/to/new-project.env
    - ⚠️ **بازِ تأییدنشده:** اسکیما به اکستنشن‌های `vector` و `pg_trgm` نیاز دارد (migration ‏`e2b3c4d5f6a7`). در compose اصلی از ایمیج `pgvector/pgvector:pg16` استفاده می‌شود؛ اینکه پلاگین Postgres خودِ Railway این اکستنشن‌ها را بدهد یا نه، از روی کد **تأیید نشده** و باید موقع ساخت سرویس آزمایش شود (`CREATE EXTENSION IF NOT EXISTS vector;` — اگر نشد، Postgres خارجی با pgvector لازم است). اسکریپت این دو اکستنشن را چک می‌کند و نبودشان NO-GO است.
 3. **اسکیما (§۴)** — فقط با `scripts/release-migrate.sh` روی DB جدید (ADR-171)، یا ری‌استور بک‌آپ.
 4. **Seed (فقط برای DB خالی، §۴)** — ساخت ادمین اول با `python -m app.seed` پایتون، **یک بار** (`RAILWAY.md` §۵).
-5. **سایدکار Python + ورکرها (§۶)** — API پایتون (تصویر `apps/api`) با start command بازنویسی‌شده **بدون** alembic/seed (`RAILWAY.md` §۶) و شش ورکر ARQ.
+5. **سایدکار Python + ورکرها (§۶)** — API پایتون (تصویر `apps/api`) با start command بازنویسی‌شده **بدون** alembic/seed و با حلقه‌های park‌شده (§۶)، سه ورکر ARQ پایتون (`ai`، `media`، `telegram`)، و سرویس `worker` راست (ADR-190).
 6. **سرویس Rust API (§۳)** — بعد از اینکه DB و سایدکارها بالا آمدند.
 7. **`cutover.sh` بدون `--dry-run`** — باید `GO` یا `DEGRADED` بدهد؛ `NO-GO` یعنی هنوز ترافیک نفرستید.
 8. **چک‌لیست تأیید (§۷)** — ‏`/health` و `/ready` و smoke روت‌ها.
@@ -146,7 +148,8 @@ bash scripts/cutover.sh --env-file /path/to/new-project.env
 - `postgres` — جداگانه (نه `DATABASE_URL` زنده)؛ بعد از ساخت، مایگریشن (§۴) روی آن اجرا شود.
 - `redis` — جداگانه؛ بدون آن rate-limit احراز هویت بسته می‌شود.
 - `sidecar` — تصویر `apps/api` اصل (همان Dockerfile اصل)؛ start command دستی **فقط uvicorn، بدون alembic و seed** (`RAILWAY.md` §۶)؛ نام سرویس و `PORT` جدا؛ با همان متغیرهای سرویس `api` (§۵)؛ متغیر `SIDECAR_URL` روی سرویس `api` باید به URL داخلی این سرویس اشاره کند، نه به `api.matoridi.ir`.
-- `worker-critical` ،`worker-ai` ،`worker-media` ،`worker-telegram` ،`worker-notifications` ،`worker-analytics` — هرکدام از تصویر `apps/api` اصل با همان متغیرها (به §۶ نگاه کنید).
+- `worker-ai` ،`worker-media` ،`worker-telegram` — هرکدام از تصویر `apps/api` اصل با همان متغیرها (به §۶ نگاه کنید). `critical` در `LOCKED_COMMIT` نه تابعی دارد نه cron و arq با صف خالی بالا نمی‌آید، پس اجرا نمی‌شود.
+- `worker` (باینری Rust، ADR-190) — همان تصویر و همان متغیرهای سرویس `api`، start command ‏`./maturidi-api-rs worker`، بدون پورت و بدون healthcheck HTTP؛ ‏`WORKER_QUEUES=notifications,analytics` (پیش‌فرض). **جای `worker-notifications` و `worker-analytics` پایتون را می‌گیرد — آن دو را بالا نیاورید.** چند نسخه مجاز است (cronها فقط روی leader با `pg_try_advisory_lock`)، ولی یکی کافی است.
 
 **چیزهایی که از روی کد قطعی است:**
 
@@ -239,7 +242,8 @@ placeholder» و «≥ ۳۲ کاراکتر یا کوتاه‌تر».
 | `REALTIME_POLL_OVERLAP_SECS` | `30` | (شاخهٔ fix/data-integrity) پنجرهٔ بازخوانی poller رویدادها. |
 | `ARGON2_MAX_CONCURRENCY` | تعداد CPU | (شاخهٔ fix/data-integrity) سقف هش‌های همزمان Argon2. |
 | `RESEND_API_KEY` یا `SMTP_*`، ‏`SMS_PROVIDER`/`SMS_API_KEY`/`SMS_SENDER` | خالی | ارسال واقعی (ADR-158)؛ نبودشان = شکست صادقانه و DEGRADED در اسکریپت، نه استاب. |
-| `SIDECAR_TIMEOUT_SECS`، ‏`WS_HEARTBEAT_*`، ‏`DISPATCHER_POLL_INTERVAL`، ‏`FASTER_WHISPER_MODEL`، ‏`RUST_LOG` | `0`، ‏`25`/`60`، ‏`1.0`، خالی، `info` | تنظیم اختیاری؛ فهرست کامل: `.env.example`. |
+| `SIDECAR_TIMEOUT_SECS`، ‏`WS_HEARTBEAT_*`، ‏`DISPATCHER_POLL_INTERVAL`، ‏`FASTER_WHISPER_MODEL`، ‏`RUST_LOG` | `0`، ‏`25`/`60`، ‏`1.0`، خالی، `info` | تنظیم اختیاری؛ فهرست کامل: `.env.example`. (‏`DISPATCHER_POLL_INTERVAL` از P2 روی سرویس `worker` خوانده می‌شود.) |
+| `WORKER_QUEUES` | `notifications,analytics` | فقط سرویس `worker` (ADR-190)؛ لیست کاما-جدا یا `none` (فقط dispatcher و حلقه‌ها). صف دیگری پذیرفته نمی‌شود و worker خارج می‌شود. |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `15` | همان مقدار زنده. |
 | `NISAB_PRICE_URL` | ندارد | override اختیاری URL قیمت نصاب (خوانده‌شده در `routes_calculators.rs` و `routes_widgets.rs`). |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` | ندارد | پروکسی خروجی برای کلاینت‌های Quran provider و timing (‏`quran_providers.rs`، ‏`routes_quran.rs`). فقط در صورت نیاز. |
@@ -263,13 +267,12 @@ placeholder» و «≥ ۳۲ کاراکتر یا کوتاه‌تر».
 
 | سرویس | Start (از فایل‌های `railway.worker-*.toml`) | چه کار می‌کند |
 |---|---|---|
-| `api` (سایدکار Python) | **روی پروژهٔ جدید `sh start.sh` نه** (که در هر بوت alembic و seed اجرا می‌کند — blocker #21)؛ start command دستی: `sh -c 'exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --timeout-graceful-shutdown 30'` (`RAILWAY.md` §۶) | فقط ۸ مسیر قرارداد سایدکار (ADR-134) + **dispatcher** (داخل lifespan همین پروسه) |
-| `worker-critical` | `python -m app.worker critical` | صف critical |
+| `api` (سایدکار Python) | **روی پروژهٔ جدید `sh start.sh` نه** (که در هر بوت alembic و seed اجرا می‌کند — blocker #21)؛ از P2 به‌جای uvicorn خام، wrapper ‏`scripts/sidecar-park.py` (همان uvicorn، بعد از park کردن `run_dispatcher`، ‏`run_usage_flush_loop`، ‏`run_ws_ticket_cleanup_loop`، ‏`run_hifz_retention_loop`) — ⚠️ **باز:** تصویر اصل این فایل را ندارد؛ روش رساندن آن به سرویس Railway (و `--proxy-headers`) هنوز تعیین/تأیید نشده (پایین را ببینید) | فقط ۸ مسیر قرارداد سایدکار (ADR-134) + listener باس Redis؛ **بدون dispatcher** |
 | `worker-ai` | `python -m app.worker ai` | ingest و reindex (‏`ingestion_runs`) |
 | `worker-media` | `python -m app.worker media` | زیرنویس/ترنسکریپت/OCR (‏faster-whisper + ffmpeg + tesseract) |
 | `worker-telegram` | `python -m app.worker telegram` | ارسال/توزیع تلگرام |
-| `worker-notifications` | `python -m app.worker notifications` | اعلان‌ها |
-| `worker-analytics` | `python -m app.worker analytics` | آنالیتیکس (+ cron همگام‌سازی وضعیت بیلد) |
+| ~~`worker-notifications`~~ / ~~`worker-analytics`~~ | **حذف (ADR-190)** — بالا نیاورید | جایشان سرویس `worker` راست است |
+| `worker` (Rust) | `./maturidi-api-rs worker` (تصویر Rust) | **تنها dispatcher** ‏`domain_events` (PUBLISH بایت‌به‌بایت مثل Python)؛ صف‌های `notifications` و `analytics` با کلیدهای arq ‏0.28.0؛ cronهای `islamic-calendar-daily` (00:05 UTC)، ‏`task-due-soon` (00/06/12/18 UTC)، ‏`build-status-sync` (هر دو دقیقه) فقط روی leader؛ پاک‌سازی ws_tickets (ساعتی) و نگه‌داشت hifz (روزانه، دور اول dry-run). بدون Redis خارج از `APP_ENV=dev` با exit 1 خارج می‌شود. |
 
 **نکتهٔ مهم دربارهٔ بررسی سایدکارها:** ورکرهای ARQ **هیچ endpointای HTTP ندارند**،
 پس اسکریپت نمی‌تواند آن‌ها را با HTTP چک کند. اسکریپت دو کار می‌کند: (۱) برای
@@ -277,11 +280,20 @@ placeholder» و «≥ ۳۲ کاراکتر یا کوتاه‌تر».
 CoinGecko، YouTube oEmbed، GitHub API، Telegram API، Resend API) یک جدول UP/DOWN
 چاپ می‌کند؛ (۲) برای ورکرها، تعداد صف‌های معلق در DB (§۴) را نشان می‌دهد و
 باقی‌مانده را به **داشبورد Railway و لاگ سرویس‌ها** می‌سپارد — حتماً قبل از
-کات‌اور، هر شش ورکر را در داشبورد `Running` ببینید و لاگشان را چک کنید.
-**dispatcher** سرویس جدا نیست — داخل همان پروسهٔ سایدکار Python بالا می‌آید
-(‏`apps/api/app/main.py` → ‏`start_realtime`)؛ پس چکِ آن، چکِ سرویس سایدکار
-است. پولر WS خودِ باینری راست فقط `domain_events` را می‌خواند و ردیفی را
-processed علامت نمی‌زند.
+کات‌اور، سه ورکر پایتون و سرویس `worker` راست را در داشبورد `Running` ببینید و لاگشان را چک کنید.
+**dispatcher** از P2 داخل سرویس `worker` راست است (ADR-190)، نه سایدکار. اسکریپت
+دو نشانهٔ زنده‌بودن آن را می‌خواند (فقط-خواندنی): کلیدهای arq
+‏`notifications:health-check` و `analytics:health-check` در Redis (worker ساعتی
+می‌نویسدشان، TTL حدود یک ساعت) و سنِ قدیمی‌ترین رویداد pending در outbox. در لاگ
+سایدکار باید `sidecar-park: parked app.core.dispatcher.run_dispatcher, …` دیده شود و
+**هرگز** `event dispatcher started`. پولر WS خودِ API راست فقط `domain_events` را
+می‌خواند و ردیفی را processed علامت نمی‌زند.
+
+⚠️ **باز (ADR-190):** در compose فایل park با volume به `/park/sidecar_park.py`
+سوار می‌شود و e2e آن را اثبات می‌کند؛ روی Railway سایدکار از تصویر اصل ساخته
+می‌شود که این فایل را ندارد. تا وقتی راهِ تأییدشده‌ای برای رساندن wrapper (یا
+معادل آن) به سرویس سایدکار Railway نوشته نشده، اجرای سایدکار با uvicorn خام یعنی
+دو dispatcher روی یک outbox (blocker #23) — کات‌اور را با این وضعیت انجام ندهید.
 
 **معنای DOWN برای هر سایدکار (همه از ADRها):**
 
@@ -294,7 +306,7 @@ processed علامت نمی‌زند.
 | `youtube-oembed` | ساخت ویدیوی خارجی بدون عنوانِ دستی 422 ‏`title_required`؛ عنوان هرگز ساخته نمی‌شود (ADR-052) |
 | `github-api` | ‏`/admin/builds/rebuild` نمی‌تواند dispatch کند (503) |
 | `telegram-api` | ارسال تلگرام کلاً ناممکن است؛ حتی وقتی API بالاست، بدون توکن در تنظیمات، ارسال‌ها `failed` می‌شوند (ADR-115) و اتصال Telethon صراحتاً 503 است (ADR-114) |
-| dispatcher/ورکرها پایین | ‏`domain_events` انباشته می‌شود (اسکریپت سنِ قدیمی‌ترین pending را نشان می‌دهد)؛ ingest، زیرنویس، ترنسکریپت/OCR، PDF گواهی، و publish تلگرام در حالت `queued`/`pending` می‌مانند و `enqueued: false` برمی‌گردد — **هیچ‌کدام جعل نمی‌شوند** |
+| `worker` راست / ورکرهای پایتون پایین | ‏`domain_events` انباشته می‌شود (dispatcher داخل `worker` راست است)، cronهای تقویم اسلامی / سررسید تسک / همگام‌سازی بیلد اجرا نمی‌شوند و کلیدهای health-check منقضی می‌شوند (اسکریپت سنِ قدیمی‌ترین pending را نشان می‌دهد)؛ ingest، زیرنویس، ترنسکریپت/OCR، PDF گواهی، و publish تلگرام در حالت `queued`/`pending` می‌مانند و `enqueued: false` برمی‌گردد — **هیچ‌کدام جعل نمی‌شوند** |
 
 ## ۷. چک‌لیست تأیید بعد از استقرار
 
