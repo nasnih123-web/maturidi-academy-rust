@@ -169,16 +169,18 @@ async fn local_model_matches_python_sentence_transformers() {
         texts.len()
     );
     println!(
-        "  raw    (384): worst {:.7} (#{} {:?}), mean {:.7}, max |Δ| {:.2e}",
+        "  raw    (384): worst {:.13} (1-cos {:.2e}, #{} {:?}), mean {:.13}, max |Δ| {:.2e}",
         raw_stats.worst,
+        1.0 - raw_stats.worst,
         raw_stats.worst_index,
         preview(&texts[raw_stats.worst_index]),
         raw_stats.mean,
         raw_stats.max_abs_diff
     );
     println!(
-        "  stored (256): worst {:.7} (#{} {:?}), mean {:.7}, max |Δ| {:.2e}",
+        "  stored (256): worst {:.13} (1-cos {:.2e}, #{} {:?}), mean {:.13}, max |Δ| {:.2e}",
         stored_stats.worst,
+        1.0 - stored_stats.worst,
         stored_stats.worst_index,
         preview(&texts[stored_stats.worst_index]),
         stored_stats.mean,
@@ -186,7 +188,7 @@ async fn local_model_matches_python_sentence_transformers() {
     );
     println!("  five lowest (index, raw, stored, text):");
     for (i, r, s) in rows.iter().take(5) {
-        println!("    #{i:<3} {r:.7} {s:.7} {:?}", preview(&texts[*i]));
+        println!("    #{i:<3} {r:.13} {s:.13} {:?}", preview(&texts[*i]));
     }
 
     if let Ok(report_path) = std::env::var("PARITY_REPORT") {

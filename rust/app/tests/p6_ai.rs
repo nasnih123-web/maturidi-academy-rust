@@ -258,7 +258,8 @@ impl Env {
     async fn seed_chunk(&self) -> Uuid {
         let run_id = self
             .queue_run(
-                json!({"text": "نماز جمعه در مذهب حنفی واجب است. Friday prayer is obligatory."}),
+                // >= 20 words (chunk_text_paragraphs min_words).
+                json!({"text": "نماز جمعه در مذهب حنفی واجب است. Friday prayer is obligatory. ".repeat(4)}),
             )
             .await;
         let out = jobs_ai::ingest_knowledge_run(&self.state, &run_id.to_string())
