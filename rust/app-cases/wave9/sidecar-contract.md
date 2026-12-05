@@ -15,8 +15,9 @@ each route against the real sidecar instead of a mock.
 > below, struck through, so the numbering of the other routes is stable
 > across documents. The `ai` ARQ queue (`ingest_knowledge_run`) is also
 > consumed by the Rust binary (`./maturidi-api-rs worker ai`), so the
-> Python side no longer needs an `ai` worker, the LLM key, or
-> sentence-transformers.
+> Python side no longer needs an `ai` worker. It still needs the LLM key
+> and its embedding stack for route #8 (`voice/ask`), whose `fatwa`
+> intent calls the original `fatwa.service` inside the sidecar.
 
 ## Rules common to all 7 routes
 
@@ -140,7 +141,7 @@ tests prove the forwarder; only staging proves the pair.
 | `SIDECAR_CONNECT_TIMEOUT_SECS` | `0` (= 5 s) | TCP connect bound. |
 | `SIDECAR_STREAM_IDLE_SECS` | `0` (= 120 s) | Per-chunk body idle bound; no total body bound. |
 | `JOB_BRIDGE` | unset (off) | `arq` → triggers enqueue ARQ jobs for the workers (ADR-188); the `ai` queue's consumer is the Rust binary since P6 (ADR-194). |
-| `EMBEDDING_MODEL_DIR` | `/opt/models/paraphrase-multilingual-MiniLM-L12-v2` (set in the image) | Rust `local_model` files: `model.onnx` + `tokenizer.json` (ADR-193). Not a sidecar variable — listed because the sidecar no longer needs sentence-transformers. |
+| `EMBEDDING_MODEL_DIR` | `/opt/models/paraphrase-multilingual-MiniLM-L12-v2` (set in the image) | Rust `local_model` files: `model.onnx` + `tokenizer.json` (ADR-193). Not a sidecar variable. |
 | `ANTHROPIC_MESSAGES_URL` | `https://api.anthropic.com/v1/messages` | Rust LLM endpoint override (tests, gateways; ADR-194). The key stays the `ai.claude_api_key` setting. |
 
 ## Database URL — one database, two spellings

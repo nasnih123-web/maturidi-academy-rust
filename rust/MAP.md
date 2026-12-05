@@ -839,7 +839,7 @@ What moved out of the Python sidecar into the Rust binary:
 The sidecar contract is now 7 routes (`rust/app-cases/wave9/sidecar-contract.md`).
 Image: `model` stage (`scripts/fetch-embedding-model.sh`, sha256-pinned), `g++` in the build stage, `libstdc++6` at runtime.
 Tests: `tests/p6_ai.rs` (mock Anthropic JSON/SSE/mid-stream error/HTTP 500, quota, ingestion, job registration, worker; the live Redis worker test runs in the CI `redis` job), `tests/embeddings_parity.rs` (CI `embeddings-parity`: Rust vs the original's Python sentence-transformers provider, cosine > 0.999 raw and stored), `e2e-stack` (ingest → Rust worker-ai `done` with the real local_model → approve → native ask + SSE).
-Gaps: no real Anthropic call in CI (staging); `voice/ask`'s fatwa intent still runs inside the sidecar's own Python stack.
+Gaps: no real Anthropic call in CI (staging); `voice/ask`'s fatwa intent still runs inside the sidecar's own Python stack (so the sidecar keeps its LLM key / embedding stack for that one route).
 
 ## Units (status)
 
