@@ -2701,8 +2701,9 @@ async fn submission_transition(
         )
         .await?;
     }
-    // Telegram hooks are best-effort and swallowed in Python too —
-    // skipped in Rust (see module docs).
+    // Telegram hooks (ADR-192): best-effort and swallowed, exactly
+    // like Python's guarded `_tg_dist` call after the commit.
+    crate::routes_telegram::fatwa_transition_hook(state, id, target, ctx.user.id).await;
     let row = fetch_submission_by_id(db, id).await?;
     Ok(Json(submission_out(&row)?))
 }

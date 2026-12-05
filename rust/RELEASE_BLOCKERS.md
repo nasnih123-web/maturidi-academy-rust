@@ -24,12 +24,11 @@ linked from `rust/MAP.md` and `README.md`.
   honest-failure path also shown (unset key → logged error, flow
   continues, resend works).
 
-### 2. The 8 sidecar routes (+ the dispute forward and the hifz live-stream relay) against the real Python sidecar — PR-4
+### 2. The 7 sidecar routes (+ the dispute forward and the hifz live-stream relay) against the real Python sidecar — PR-4
 - **What:** the forwarder is hardened and mock-tested (ADR-159,
   `rust/app-cases/wave9/sidecar-contract.md`), but no request has
   ever travelled Rust → real Python sidecar → Rust.
-- **Why it blocks:** fatwa ask (incl. SSE streaming), the receipt
-  PDF, the four hifz ASR routes and voice transcribe/ask are all
+- **Why it blocks:** fatwa ask (incl. SSE streaming), the four hifz ASR routes and voice transcribe/ask are all
   user-facing; a shape mismatch, a quota difference or a timeout
   misestimate only shows up against the real sidecar.
 - **Unblocks when:** in staging, each of the 8 routes is called
@@ -48,7 +47,9 @@ linked from `rust/MAP.md` and `README.md`.
   never processes is a feature that never happens.
 - **Unblocks when:** in staging, one real job per queue is enqueued
   and observed completing in the worker logs; the six
-  `railway.worker-*.toml` services start on the new Railway project;
+  `railway.worker-*.toml` services start on the new Railway project
+  (the `telegram` queue is consumed by `maturidi-api-rs worker
+  telegram`, ADR-192 — its Railway service must run the Rust image);
   cron jobs fire on schedule; the dispatcher marks `domain_events`
   rows processed.
 
@@ -108,15 +109,16 @@ linked from `rust/MAP.md` and `README.md`.
 - **Unblocks when:** the Python limits are ported and a test proves
   the 429 at the documented threshold.
 
-### 9. Certificate PDF sidecar trigger unspecified — PR-4 (ADR-061)
-- **What:** the certificate record is issued natively and the PDF
-  download 404s until the Python sidecar renders
-  `certificates/{code}.pdf` — but whether the sidecar is triggered
-  by polling or by queue is still unspecified.
-- **Why it blocks:** a certificate that is issued but never rendered
-  is a broken promise to the learner (LMS completion flow).
-- **Unblocks when:** the trigger is specified, implemented, and a
-  certificate issued in staging renders its PDF end-to-end.
+### 9. Certificate PDF — renderer now native, staging proof pending (ADR-191, was ADR-061)
+- **What:** the certificate PDF is rendered by the Rust binary when the
+  certificate is issued and stored at `certificates/{code}.pdf`
+  (`pdf_storage_ref` set); the receipt PDF route is native too. Proven
+  in CI (`wave6`, `wave7_finance`, `e2e-stack`), not yet in staging.
+- **Why it blocks:** the fonts must be present in the deployed image
+  (the Dockerfile copies them) and S3 storage must accept the object.
+- **Unblocks when:** a certificate issued in staging downloads a PDF
+  whose `pdftotext` matches the Python original's, and a receipt
+  downloads for its owner (403 for anyone else).
 
 ### 10. Subtitle generation sidecar trigger — PR-4 (ADR-045)
 - **What:** subtitle generation stays a Python sidecar; the trigger

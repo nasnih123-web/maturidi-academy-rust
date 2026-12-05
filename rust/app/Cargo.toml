@@ -50,6 +50,20 @@ cbc = { version = "0.1", features = ["alloc"] }
 hmac = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"
+# P3 (ADR-191) — native trilingual PDFs (certificate on issue, donation
+# receipt): krilla writes the PDF (font subsetting, ToUnicode), rustybuzz
+# shapes Arabic/Persian runs (joining forms, lam-alef), unicode-bidi
+# orders mixed fa/en lines (UAX #9). Fonts are the system Noto/DejaVu
+# files the Python image used (see pdf.rs).
+krilla = { version = "0.8", default-features = false, features = ["simple-text"] }
+rustybuzz = "0.20"
+unicode-bidi = "0.3"
+# P4 (ADR-192) — the MTProto user client for the connect flow and the
+# channel import (Telethon replacement). In-memory session only (no
+# sqlite storage feature); sessions persist as Telethon StringSessions.
+grammers-client = { version = "0.12", default-features = false }
+grammers-session = { version = "0.12", default-features = false }
+grammers-tl-types = "0.12"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

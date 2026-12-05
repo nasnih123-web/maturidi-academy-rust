@@ -131,9 +131,9 @@ services:
     # ffmpeg, tesseract, poppler and faster-whisper — all in the image.
     <<: *python
     command: ["python", "-m", "app.worker", "media"]
-  worker-telegram:
-    <<: *python
-    command: ["python", "-m", "app.worker", "telegram"]
+  # worker-telegram is the Rust binary (ADR-192): the same ARQ protocol
+  # on the `telegram` queue (4 concurrent, 5 tries, 300 s), Bot API +
+  # MTProto natively. Defined after `api` (same image).
   worker-notifications:
     <<: *python
     command: ["python", "-m", "app.worker", "notifications"]
@@ -162,6 +162,22 @@ services:
       PORT: "8000"
     ports:
       - "${API_PORT:-8080}:8000"
+    volumes:
+      - storage:/data/storage
+
+  worker-telegram:
+    <<: *shared-env
+    image: maturidi-api-rs:compose
+    pull_policy: never
+    restart: unless-stopped
+    command: ["./maturidi-api-rs", "worker", "telegram"]
+    depends_on:
+      api: { condition: service_started }
+      redis: { condition: service_healthy }
+    environment:
+      DATABASE_URL: "postgres://maturidi:${POSTGRES_PASSWORD:-compose-dummy-pg-password}@postgres:5432/maturidi"
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_LOCAL_DIR: /data/storage
     volumes:
       - storage:/data/storage
 

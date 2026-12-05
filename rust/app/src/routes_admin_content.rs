@@ -1216,7 +1216,7 @@ async fn distribution_state(
 /// `is_channel_allowed` — the serve-time gate: explicit row, then the
 /// domain's native distribution, then allowed. An unknown adapter is
 /// allowed (Python catches the `APIError` and returns `True`).
-async fn is_channel_allowed(
+pub(crate) async fn is_channel_allowed(
     db: &Db,
     domain: &str,
     content_type: &str,
@@ -1409,6 +1409,17 @@ async fn apply_distribution(
 /// workflow status. Each domain keeps its own side effects (version
 /// bumps, `published_at`, domain event + domain audit); the center's
 /// own audit is logged by the caller.
+/// The fatwa Telegram hooks run inside Python's
+/// `submissions_service.transition`, which the control centre calls
+/// for fatwa submissions; other adapters have none.
+async fn fatwa_hook(state: &AppState, adapter: &Adapter, item_id: &str, to: &str, actor: &AuthCtx) {
+    if matches!(adapter.kind, AdapterKind::FatwaSubmission) {
+        if let Ok(id) = item_id.parse::<Uuid>() {
+            crate::routes_telegram::fatwa_transition_hook(state, id, to, actor.user.id).await;
+        }
+    }
+}
+
 async fn adapter_transition(
     db: &Db,
     adapter: &Adapter,
@@ -2106,7 +2117,9 @@ pub async fn get_item_detail(
 
 /// One bulk `transition` item. Returns the entry's extra fields
 /// (`from`/`to`, or `skipped` + `reason`).
+#[allow(clippy::too_many_arguments)]
 async fn bulk_transition_item(
+    state: &AppState,
     db: &Db,
     adapter: &Adapter,
     item_id: &str,
@@ -2152,6 +2165,7 @@ async fn bulk_transition_item(
     }
     validate_transition(&current, &to)?;
     let new_status = adapter_transition(db, adapter, item_id, &to, actor).await?;
+    fatwa_hook(state, adapter, item_id, &to, actor).await;
     log_audit(
         db,
         Some(actor.user.id),
@@ -2429,6 +2443,7 @@ pub async fn bulk_action(
         let outcome: Result<Value, ApiError> = match action.as_str() {
             "transition" => {
                 bulk_transition_item(
+                    &state,
                     db,
                     adapter,
                     item_id,
@@ -3302,6 +3317,7 @@ pub async fn transition_item(
     }
     validate_transition(&current, &to)?;
     let new_status = adapter_transition(db, adapter, &item_id, &to, &ctx).await?;
+    fatwa_hook(&state, adapter, &item_id, &to, &ctx).await;
     let (ip, ua) = client_ip_ua(&headers, peer, &state);
     let mut new_values = json!({ "workflow_status": new_status });
     if let Some(n) = &note {

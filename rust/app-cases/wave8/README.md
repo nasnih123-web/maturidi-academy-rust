@@ -61,9 +61,8 @@ executable coverage lives in `rust/app/tests/wave8_*.rs`.
   → 404.
 - `lift-06-sidecar-fatwa-503.json` — `POST /api/v1/fatwa/ask` with
   `SIDECAR_URL` unset → 503 `fatwa_ask_unavailable`.
-- `lift-07-sidecar-receipt-503.json` — `GET
-  /api/v1/finance/receipts/{id}` with `SIDECAR_URL` unset → 503
-  `receipt_pdf_unavailable`.
+- `lift-07` (receipt 503) — removed: the receipt PDF is native since
+  ADR-191 (`wave7_finance::receipt_pdf_is_native_with_python_auth_order`).
 - `lift-08-sidecar-hifz-grade-503.json` — `POST
   /api/v1/quran/hifz/attempts/{id}/grade` with `SIDECAR_URL` unset →
   503 `hifz_asr_unavailable`.

@@ -77,6 +77,14 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: clippy, rustfmt
+      - name: PDF fonts + poppler (ADR-191)
+        # The native certificate/receipt renderer reads the same system
+        # fonts the Python image used (Noto Sans/Naskh Arabic, DejaVu
+        # Sans); poppler-utils gives pdftotext for the text-equivalence
+        # tests.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-core fonts-dejavu-core poppler-utils
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -324,6 +332,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100.0"
+      - name: PDF fonts (ADR-191)
+        # pg_smoke completes a course, which renders the certificate
+        # PDF on issue; like the Python service it fails without the
+        # Arabic/Latin system fonts.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-core fonts-dejavu-core
       - name: Release migration (scripts/release-migrate.sh)
         env:
           CUTOVER_ACK_NEW_PROJECT: "yes"

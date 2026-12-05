@@ -607,15 +607,6 @@ const SIDECAR_FATWA_ASK: SidecarRoute = SidecarRoute {
     over_cap_message: "درخواست بیش از حد بزرگ است",
 };
 
-const SIDECAR_RECEIPT_PDF: SidecarRoute = SidecarRoute {
-    code: "receipt_pdf_unavailable",
-    timeout_secs: 60,
-    body_cap: 1024,
-    over_cap_status: StatusCode::PAYLOAD_TOO_LARGE,
-    over_cap_code: "request_too_large",
-    over_cap_message: "درخواست بیش از حد بزرگ است",
-};
-
 const SIDECAR_HIFZ: SidecarRoute = SidecarRoute {
     code: "hifz_asr_unavailable",
     timeout_secs: 300,
@@ -896,13 +887,6 @@ pub async fn sidecar_fatwa_ask(
     req: Request<Body>,
 ) -> Response<Body> {
     forward_to_sidecar(&state, req, &SIDECAR_FATWA_ASK).await
-}
-
-pub async fn sidecar_receipt_pdf(
-    State(state): State<AppState>,
-    req: Request<Body>,
-) -> Response<Body> {
-    forward_to_sidecar(&state, req, &SIDECAR_RECEIPT_PDF).await
 }
 
 pub async fn sidecar_hifz_grade(

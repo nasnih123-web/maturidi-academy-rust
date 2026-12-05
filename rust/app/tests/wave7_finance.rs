@@ -6,8 +6,7 @@
 //! reject, receipt scan gate, proof image), campaigns (public + admin
 //! CRUD), admin donation/ledger lists with cursor pagination,
 //! reconciliation, gateway statuses, FX rates, recurring donations,
-//! and the sidecar receipt route (503 `receipt_pdf_unavailable` with
-//! `SIDECAR_URL` unset).
+//! and the native receipt PDF route (ADR-191).
 //!
 //! Each test builds a fresh in-memory sqlite DB (`TEST_SCHEMA`) and a
 //! fresh `AppState`, then drives the real Axum router with `oneshot` —
@@ -1689,21 +1688,94 @@ async fn fx_rate_fixed_invalid_and_unavailable() {
 }
 
 #[tokio::test]
-async fn receipt_route_is_sidecar_not_native() {
-    // FIN-01 / ADR-134: the receipt PDF needs reportlab, so the route
-    // is a sidecar-contract route — with SIDECAR_URL unset it answers
-    // 503 receipt_pdf_unavailable.
+async fn receipt_pdf_is_native_with_python_auth_order() {
+    // ADR-191: the receipt PDF is rendered natively (was the
+    // sidecar's FIN-01 route). Order like Python: login, UUID path
+    // check, 404, then owner or finance.manage.
     let env = Env::sqlite().await;
-    let (_uid, token, _) = register_user(&env, "owner@example.com").await;
-    let id = Uuid::new_v4();
+    let (owner_uid, owner_token, _) = register_user(&env, "owner@example.com").await;
+    let (_other_uid, other_token, _) = register_user(&env, "other@example.com").await;
+    let (_admin_uid, admin_token) = admin_user(&env, "fin-admin@example.com").await;
+
+    // No login → 401 before anything else (even a bad UUID).
     let (status, body) = env
-        .call(authed(
-            req(Method::GET, &format!("/api/v1/finance/receipts/{id}"), None),
-            &token,
+        .call(req(
+            Method::GET,
+            "/api/v1/finance/receipts/not-a-uuid",
+            None,
         ))
         .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(err_code(&body), "receipt_pdf_unavailable");
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    // Logged in, bad UUID → 422.
+    let (status, body) = env
+        .call(authed(
+            req(Method::GET, "/api/v1/finance/receipts/not-a-uuid", None),
+            &owner_token,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // Unknown donation → 404 donation_not_found.
+    let (status, body) = env
+        .call(authed(
+            req(
+                Method::GET,
+                &format!("/api/v1/finance/receipts/{}", Uuid::new_v4()),
+                None,
+            ),
+            &owner_token,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(err_code(&body), "donation_not_found");
+
+    // A donation owned by `owner`.
+    let intent_id = Uuid::new_v4();
+    let id = seed_donation(&env, intent_id, "REF-RECEIPT-1", 1_250_000).await;
+    env.db
+        .execute(
+            "UPDATE donations SET donor_id = ?, donor_name = ? WHERE id = ?",
+            &[
+                as_uuid(&owner_uid).into_arg(),
+                "اهداکنندهٔ آزمایشی".into_arg(),
+                id.into_arg(),
+            ],
+        )
+        .await
+        .unwrap();
+    let path = format!("/api/v1/finance/receipts/{id}");
+
+    // Another user → 403 forbidden.
+    let (status, body) = env
+        .call(authed(req(Method::GET, &path, None), &other_token))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(err_code(&body), "forbidden");
+
+    // Owner and finance.manage → 200, a real PDF, attachment name.
+    for token in [&owner_token, &admin_token] {
+        let (status, headers, bytes) = env
+            .call_raw(authed(req(Method::GET, &path, None), token))
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            headers.get("content-type").unwrap().to_str().unwrap(),
+            "application/pdf"
+        );
+        assert_eq!(
+            headers
+                .get("content-disposition")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("attachment; filename=\"receipt-{id}.pdf\"")
+        );
+        assert!(bytes.starts_with(b"%PDF"), "receipt is a PDF");
+    }
 }
 
 // ============================ Postgres smoke ===============================
