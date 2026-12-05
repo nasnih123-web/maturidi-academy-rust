@@ -820,7 +820,7 @@ async fn kill_switches_are_ignored_routes_stay_native() {
 #[tokio::test]
 async fn sidecar_forwards_to_live_sidecar() {
     let mock = Router::new().route(
-        "/api/v1/fatwa/ask",
+        "/api/v1/voice/ask",
         post(|req: Request<Body>| async move {
             let (parts, body) = req.into_parts();
             let echoed = parts
@@ -846,7 +846,7 @@ async fn sidecar_forwards_to_live_sidecar() {
     let env = Env::sqlite_with(config).await;
     let request = Request::builder()
         .method(Method::POST)
-        .uri("/api/v1/fatwa/ask?debug=1")
+        .uri("/api/v1/voice/ask?debug=1")
         .header("content-type", "application/json")
         .header("x-test", "hello")
         .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 43111))))
@@ -874,12 +874,12 @@ async fn sidecar_unreachable_answers_503() {
     let (status, body) = env
         .call(req(
             Method::POST,
-            "/api/v1/fatwa/ask",
+            "/api/v1/voice/ask",
             Some(json!({"question": "hi"})),
         ))
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(err_code(&body), "fatwa_ask_unavailable");
+    assert_eq!(err_code(&body), "voice_stt_unavailable");
 }
 
 // ============================ WebSocket ============================

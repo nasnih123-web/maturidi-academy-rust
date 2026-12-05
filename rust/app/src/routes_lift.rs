@@ -598,15 +598,6 @@ struct SidecarRoute {
 
 const AUDIO_CAP: usize = 32 * 1024 * 1024; // Python MAX_AUDIO_BYTES
 
-const SIDECAR_FATWA_ASK: SidecarRoute = SidecarRoute {
-    code: "fatwa_ask_unavailable",
-    timeout_secs: 300,
-    body_cap: 1024 * 1024,
-    over_cap_status: StatusCode::PAYLOAD_TOO_LARGE,
-    over_cap_code: "request_too_large",
-    over_cap_message: "درخواست بیش از حد بزرگ است",
-};
-
 const SIDECAR_RECEIPT_PDF: SidecarRoute = SidecarRoute {
     code: "receipt_pdf_unavailable",
     timeout_secs: 60,
@@ -889,13 +880,6 @@ fn sidecar_unavailable(code: &'static str) -> Response<Body> {
         "سرویس جانبی در دسترس نیست",
     )
     .into_response()
-}
-
-pub async fn sidecar_fatwa_ask(
-    State(state): State<AppState>,
-    req: Request<Body>,
-) -> Response<Body> {
-    forward_to_sidecar(&state, req, &SIDECAR_FATWA_ASK).await
 }
 
 pub async fn sidecar_receipt_pdf(

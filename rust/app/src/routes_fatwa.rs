@@ -2,11 +2,9 @@
 //! positions/categories/trusted-sources/audit, submissions, clusters,
 //! saved fatwas. Ported from `apps/api/app/modules/fatwa/`.
 //!
-//! `POST /api/v1/fatwa/ask` (the AI assistant / mufti) is deliberately
-//! NOT registered here — since the Wave 8 lift it is a sidecar-contract
-//! route in `routes_lift` (ADR-134), forwarding to `SIDECAR_URL` when
-//! one is configured and answering an honest 503 `fatwa_ask_unavailable`
-//! when it is not.
+//! `POST /api/v1/fatwa/ask` (the AI assistant / mufti) lives in
+//! `routes_fatwa_ask` — native since P6 (ADR-194); it was a
+//! sidecar-contract route from the Wave 8 lift (ADR-134) until then.
 //!
 //! Check order (FastAPI signature order): path UUID → body (422) →
 //! auth (401) → permission (403) → service checks (404/409/422).
@@ -35,8 +33,8 @@ use crate::{
     authn::{authenticate, client_ip, require_permission, AuthCtx},
     db::{utc_now, Arg, Db, DynRow, IntoArg},
     embeddings::{
-        chunk_to_citation, cosine_similarity, hash_embed, hash_embed_many, resolve_provider,
-        search_chunks, ScoredChunk, AI_SCOPES, HASH_MODEL, HASH_PROVIDER, PROJECTION_ID,
+        chunk_to_citation, cosine_similarity, current_provider, embed_with, search_chunks,
+        set_embedding_vec, vector_json, ScoredChunk, AI_SCOPES, PROJECTION_ID,
     },
     errors::{ApiError, ApiResult},
     settings::{get_setting, get_typed_setting},
@@ -958,8 +956,13 @@ pub async fn verify_check(
             && chunks[0].topic_category.is_some()
             && chunks[0].topic_category == chunks[1].topic_category
         {
-            let vecs =
-                hash_embed_many(&[chunks[0].chunk_text.clone(), chunks[1].chunk_text.clone()]);
+            let provider = current_provider(&state).await?;
+            let vecs = embed_with(
+                &state,
+                &provider,
+                &[chunks[0].chunk_text.clone(), chunks[1].chunk_text.clone()],
+            )
+            .await?;
             if cosine_similarity(&vecs[0], &vecs[1]) < 0.6 {
                 verdict = "conflicting";
                 note = "متن ورودی به دو منبع هم‌موضوع ولی ناهمسو نزدیک است؛ نیازمند بررسی انسانی";
@@ -1159,8 +1162,12 @@ pub async fn admin_chunk_create(
     let madhab_scope = opt_str_raw_max(&parsed, "madhab_scope", 16)?;
     let ai_scopes = parse_ai_scopes(&parsed)?;
     check_ai_scopes(&ai_scopes)?;
-    resolve_provider(&state).await?;
-    let vector = hash_embed(&chunk_text);
+    let provider = current_provider(&state).await?;
+    let vector = embed_with(&state, &provider, std::slice::from_ref(&chunk_text))
+        .await?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     let db = state.db_or_500()?;
     let id = Uuid::new_v4();
     let now = utc_now();
@@ -1169,9 +1176,9 @@ pub async fn admin_chunk_create(
         &[
             id.into_arg(),
             chunk_text.into_arg(),
-            Value::Array(vector.iter().map(|v| json!(v)).collect()).into_arg(),
-            HASH_PROVIDER.into_arg(),
-            HASH_MODEL.into_arg(),
+            vector_json(&vector).into_arg(),
+            provider.name().into_arg(),
+            provider.model().into_arg(),
             PROJECTION_ID.into_arg(),
             source_type.into_arg(),
             source_ref.into_arg(),
@@ -1185,6 +1192,7 @@ pub async fn admin_chunk_create(
         ],
     )
     .await?;
+    set_embedding_vec(db, id, &vector).await?;
     log_audit(
         db,
         Some(ctx.user.id),
@@ -2817,8 +2825,12 @@ pub async fn submission_add_to_rag(
         parts.push(ev.to_string());
     }
     let chunk_text = parts.join("\n\n");
-    resolve_provider(&state).await?;
-    let vector = hash_embed(&chunk_text);
+    let provider = current_provider(&state).await?;
+    let vector = embed_with(&state, &provider, std::slice::from_ref(&chunk_text))
+        .await?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     let chunk_id = Uuid::new_v4();
     let now = utc_now();
     db.execute(
@@ -2826,9 +2838,9 @@ pub async fn submission_add_to_rag(
         &[
             chunk_id.into_arg(),
             chunk_text.into_arg(),
-            Value::Array(vector.iter().map(|v| json!(v)).collect()).into_arg(),
-            HASH_PROVIDER.into_arg(),
-            HASH_MODEL.into_arg(),
+            vector_json(&vector).into_arg(),
+            provider.name().into_arg(),
+            provider.model().into_arg(),
             PROJECTION_ID.into_arg(),
             json!({ "type": "fatwa_submission", "id": id.to_string(), "version": version }).into_arg(),
             title.into_arg(),
@@ -2840,6 +2852,7 @@ pub async fn submission_add_to_rag(
         ],
     )
     .await?;
+    set_embedding_vec(db, chunk_id, &vector).await?;
     emit_event(
         db,
         "fatwa_submission",
@@ -2975,8 +2988,12 @@ pub async fn submit_question(
             "متن سوال نمی‌تواند خالی باشد",
         ));
     }
-    resolve_provider(&state).await?;
-    let query_vec = hash_embed(&cleaned);
+    let provider = current_provider(&state).await?;
+    let query_vec = embed_with(&state, &provider, std::slice::from_ref(&cleaned))
+        .await?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     let threshold = cluster_threshold(&state).await;
     let db = state.db_or_500()?;
     let clusters = db

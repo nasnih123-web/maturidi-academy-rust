@@ -78,6 +78,7 @@ impl Env {
             .await
             .expect("sqlite connect");
         init_test_schema(&db).await.expect("test schema");
+        seed_embedding_provider_hash(&db).await;
         let state = AppState::with_db(test_config(), Some(db.clone()));
         Self { state, db }
     }
@@ -1671,6 +1672,7 @@ async fn wave8_pg_smoke() {
             .unwrap();
     }
     init_test_schema(&db).await.expect("pg test schema");
+    seed_embedding_provider_hash(&db).await;
     let state = AppState::with_db(test_config(), Some(db.clone()));
     let env = Env { state, db };
 
@@ -1697,12 +1699,12 @@ async fn wave8_pg_smoke() {
     let (status, body) = env
         .call(req(
             Method::POST,
-            "/api/v1/fatwa/ask",
+            "/api/v1/voice/ask",
             Some(ReqBody::Json(json!({ "question": "سوال تستی" }))),
         ))
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(err_code(&body), "fatwa_ask_unavailable");
+    assert_eq!(err_code(&body), "voice_stt_unavailable");
 
     // Projects: empty list for a projects.manage holder, 403 for a
     // plain user (staff-reader gate).
@@ -1725,4 +1727,19 @@ async fn wave8_pg_smoke() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(err_code(&body), "forbidden");
+}
+
+/// Python's test suite runs with `app_env == "dev"`, where an unset
+/// `ai.embedding_provider` resolves to `hash`; these tests run with
+/// `APP_ENV=test`, where the P5 resolution picks `local_model`
+/// (ADR-193). Pin the provider the Python tests effectively use.
+async fn seed_embedding_provider_hash(db: &maturidi_api_rs::Db) {
+    use maturidi_api_rs::IntoArg as _;
+    let envelope = maturidi_api_rs::encrypt_value(&test_config(), "\"hash\"");
+    db.execute(
+        "INSERT INTO platform_settings (key, value, encryption_key_version, updated_at) VALUES ('ai.embedding_provider', ?, 1, CURRENT_TIMESTAMP)",
+        &[envelope.into_arg()],
+    )
+    .await
+    .expect("seed ai.embedding_provider");
 }

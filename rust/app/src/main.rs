@@ -43,6 +43,31 @@ async fn main() {
     for warning in maturidi_api_rs::boot_checks::production_warnings(&config) {
         tracing::warn!("{warning}");
     }
+    // Subcommands (P6, ADR-194):
+    //   maturidi-api-rs worker <queue>   — arq consumer (replaces worker-ai)
+    //   maturidi-api-rs reindex [args]   — port of app.modules.fatwa.reindex
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    match argv.first().map(String::as_str) {
+        Some("worker") => {
+            let Some(queue) = argv.get(1) else {
+                eprintln!("usage: maturidi-api-rs worker <queue>");
+                std::process::exit(2);
+            };
+            let state = AppState::new(config).await;
+            let code = maturidi_api_rs::arq_worker::run(state, queue).await;
+            std::process::exit(code);
+        }
+        Some("reindex") => {
+            let state = AppState::new(config).await;
+            let code = maturidi_api_rs::jobs_ai::reindex_main(&state, &argv[1..]).await;
+            std::process::exit(code);
+        }
+        Some(other) if !other.starts_with('-') => {
+            eprintln!("unknown subcommand: {other} (expected: worker <queue> | reindex)");
+            std::process::exit(2);
+        }
+        _ => {}
+    }
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,

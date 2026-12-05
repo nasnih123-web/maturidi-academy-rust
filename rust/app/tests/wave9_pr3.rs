@@ -6,7 +6,7 @@
 //!   paths, and honest failure when unset. No live key exists here;
 //!   a real delivery is a PR-4 staging proof.
 //! * Sidecar (ADR-159): a mock sidecar proves forward-on-success for
-//!   all 8 routes, honest 503s, per-route timeouts and body caps, and
+//!   all 7 sidecar routes, honest 503s, per-route timeouts and body caps, and
 //!   SSE streaming (first event arrives while the mock is still
 //!   holding the stream open).
 //! * Storage (ADR-162): SigV4 signatures are proven against an
@@ -474,8 +474,8 @@ async fn mail_redact_secrets() {
 
 // ============================ sidecar ============================
 
+// fatwa/ask left the sidecar contract in P6 (ADR-194).
 const SIDECAR_ROUTES: &[(&str, &str, &str)] = &[
-    ("POST", "/api/v1/fatwa/ask", "fatwa_ask_unavailable"),
     ("GET", "/api/v1/finance/receipts/11111111-1111-1111-1111-111111111111", "receipt_pdf_unavailable"),
     ("POST", "/api/v1/quran/hifz/attempts/11111111-1111-1111-1111-111111111111/grade", "hifz_asr_unavailable"),
     ("POST", "/api/v1/quran/hifz/attempts/11111111-1111-1111-1111-111111111111/grade-word", "hifz_asr_unavailable"),
@@ -534,7 +534,7 @@ async fn mock_sidecar_ok() -> (SocketAddr, Arc<AtomicUsize>) {
 }
 
 #[tokio::test]
-async fn sidecar_forwards_all_eight() {
+async fn sidecar_forwards_every_sidecar_route() {
     let (addr, hits) = mock_sidecar_ok().await;
     let mut config = test_config();
     config.sidecar_url = Some(format!("http://{addr}"));
@@ -544,7 +544,9 @@ async fn sidecar_forwards_all_eight() {
         assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
         assert_eq!(body["route"], json!(*path));
     }
-    assert_eq!(hits.load(Ordering::SeqCst), 8);
+    // Seven since P6: fatwa/ask is native now (ADR-194).
+    assert_eq!(hits.load(Ordering::SeqCst), SIDECAR_ROUTES.len());
+    assert_eq!(SIDECAR_ROUTES.len(), 7);
 }
 
 #[tokio::test]
@@ -566,9 +568,9 @@ async fn sidecar_unreachable_503() {
     let mut config = test_config();
     config.sidecar_url = Some("http://127.0.0.1:9".to_string());
     let env = Env::sqlite_with(config).await;
-    let (status, body) = env.call(sidecar_req("POST", "/api/v1/fatwa/ask")).await;
+    let (status, body) = env.call(sidecar_req("POST", "/api/v1/voice/ask")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(err_code(&body), "fatwa_ask_unavailable");
+    assert_eq!(err_code(&body), "voice_stt_unavailable");
 }
 
 #[tokio::test]
@@ -576,7 +578,7 @@ async fn sidecar_timeout_503() {
     // Mock sleeps 3 s; the route timeout is overridden to 1 s, so the
     // forwarder must 503 instead of waiting for the sidecar.
     let router = Router::new().route(
-        "/api/v1/fatwa/ask",
+        "/api/v1/voice/ask",
         post(|| async {
             tokio::time::sleep(Duration::from_secs(3)).await;
             Json(json!({"answer": "too late"})).into_response()
@@ -587,30 +589,32 @@ async fn sidecar_timeout_503() {
     config.sidecar_url = Some(format!("http://{addr}"));
     config.sidecar_timeout_secs = 1;
     let env = Env::sqlite_with(config).await;
-    let (status, body) = env.call(sidecar_req("POST", "/api/v1/fatwa/ask")).await;
+    let (status, body) = env.call(sidecar_req("POST", "/api/v1/voice/ask")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(err_code(&body), "fatwa_ask_unavailable");
+    assert_eq!(err_code(&body), "voice_stt_unavailable");
 }
 
 #[tokio::test]
-async fn sidecar_fatwa_body_cap() {
-    // 2 MB JSON to fatwa/ask: the forwarder cap is 1 MB, so this 413s
-    // before any upstream call — the mock must never be hit.
+async fn sidecar_voice_ask_body_cap() {
+    // 33 MB to voice/ask: over the 32 MB audio cap, so this answers
+    // 422 `audio_too_large` before any upstream call — the mock must
+    // never be hit. (Before P6 this test used fatwa/ask's 1 MB cap;
+    // fatwa/ask is native now, ADR-194.)
     let (addr, hits) = mock_sidecar_ok().await;
     let mut config = test_config();
     config.sidecar_url = Some(format!("http://{addr}"));
     let env = Env::sqlite_with(config).await;
-    let big = "x".repeat(2 * 1024 * 1024);
+    let big = vec![0u8; 33 * 1024 * 1024];
     let request = Request::builder()
         .method(Method::POST)
-        .uri("/api/v1/fatwa/ask")
-        .header("content-type", "application/json")
+        .uri("/api/v1/voice/ask")
+        .header("content-type", "application/octet-stream")
         .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 43111))))
-        .body(Body::from(format!("{{\"question\": \"{big}\"}}")))
+        .body(Body::from(big))
         .unwrap();
     let (status, body) = env.call(request).await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
-    assert_eq!(err_code(&body), "request_too_large");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(err_code(&body), "audio_too_large");
     assert_eq!(hits.load(Ordering::SeqCst), 0, "over-cap never forwarded");
 }
 
@@ -663,7 +667,7 @@ async fn sidecar_sse_streams() {
     // would only arrive after the mock finished.
     use futures_util::StreamExt;
     let sse = Router::new().route(
-        "/api/v1/fatwa/ask",
+        "/api/v1/voice/ask",
         post(|| async {
             let stream = futures_util::stream::unfold(0u8, |state| async move {
                 match state {
@@ -699,7 +703,7 @@ async fn sidecar_sse_streams() {
     let env = Env::sqlite_with(config).await;
     let request = Request::builder()
         .method(Method::POST)
-        .uri("/api/v1/fatwa/ask?stream=true")
+        .uri("/api/v1/voice/ask?stream=true")
         .header("content-type", "application/json")
         .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 43111))))
         .body(Body::from("{\"question\": \"hi\"}"))
@@ -756,7 +760,7 @@ async fn mock_sidecar_status(
     body: &'static str,
 ) -> SocketAddr {
     let router = Router::new().route(
-        "/api/v1/fatwa/ask",
+        "/api/v1/voice/ask",
         post(
             move || async move { (status, [("content-type", content_type)], body).into_response() },
         ),
@@ -782,9 +786,9 @@ async fn sidecar_gateway_html_502_504_503_get_the_envelope() {
         let mut config = test_config();
         config.sidecar_url = Some(format!("http://{addr}"));
         let env = Env::sqlite_with(config).await;
-        let (got, body) = env.call(fatwa_post("/api/v1/fatwa/ask")).await;
+        let (got, body) = env.call(fatwa_post("/api/v1/voice/ask")).await;
         assert_eq!(got, StatusCode::SERVICE_UNAVAILABLE, "{status}: {body}");
-        assert_eq!(err_code(&body), "fatwa_ask_unavailable", "{status}: {body}");
+        assert_eq!(err_code(&body), "voice_stt_unavailable", "{status}: {body}");
     }
 }
 
@@ -808,7 +812,7 @@ async fn sidecar_json_errors_and_4xx_pass_through() {
         let mut config = test_config();
         config.sidecar_url = Some(format!("http://{addr}"));
         let env = Env::sqlite_with(config).await;
-        let (got, body) = env.call(fatwa_post("/api/v1/fatwa/ask")).await;
+        let (got, body) = env.call(fatwa_post("/api/v1/voice/ask")).await;
         assert_eq!(got, status, "{body}");
         assert_eq!(err_code(&body), code, "{body}");
     }
@@ -821,7 +825,7 @@ async fn sidecar_long_stream_is_not_cut_by_the_route_timeout() {
     // 300 ms) must arrive whole, through [DONE].
     use futures_util::StreamExt;
     let router = Router::new().route(
-        "/api/v1/fatwa/ask",
+        "/api/v1/voice/ask",
         post(|| async {
             let stream = futures_util::stream::unfold(0u8, |i| async move {
                 if i > 8 {
@@ -854,7 +858,7 @@ async fn sidecar_long_stream_is_not_cut_by_the_route_timeout() {
     let env = Env::sqlite_with(config).await;
     let res = env
         .router()
-        .oneshot(fatwa_post("/api/v1/fatwa/ask?stream=true"))
+        .oneshot(fatwa_post("/api/v1/voice/ask?stream=true"))
         .await
         .expect("oneshot");
     assert_eq!(res.status(), StatusCode::OK);
@@ -882,7 +886,7 @@ async fn sidecar_stalled_sse_ends_with_error_event_and_done() {
     // hanging or being cut without a terminator.
     use futures_util::StreamExt;
     let router = Router::new().route(
-        "/api/v1/fatwa/ask",
+        "/api/v1/voice/ask",
         post(|| async {
             let stream = futures_util::stream::unfold(0u8, |i| async move {
                 match i {
@@ -914,7 +918,7 @@ async fn sidecar_stalled_sse_ends_with_error_event_and_done() {
     let started = std::time::Instant::now();
     let res = env
         .router()
-        .oneshot(fatwa_post("/api/v1/fatwa/ask?stream=true"))
+        .oneshot(fatwa_post("/api/v1/voice/ask?stream=true"))
         .await
         .expect("oneshot");
     assert_eq!(res.status(), StatusCode::OK);
@@ -933,8 +937,8 @@ async fn sidecar_stalled_sse_ends_with_error_event_and_done() {
     let text = String::from_utf8_lossy(&all).to_string();
     assert!(text.contains("\"token\": \"a\""), "{text}");
     assert!(
-        text.contains("{\"error\":\"fatwa_ask_unavailable\",\"type\":\"error\"}")
-            || text.contains("{\"type\":\"error\",\"error\":\"fatwa_ask_unavailable\"}"),
+        text.contains("{\"error\":\"voice_stt_unavailable\",\"type\":\"error\"}")
+            || text.contains("{\"type\":\"error\",\"error\":\"voice_stt_unavailable\"}"),
         "error event: {text}"
     );
     assert!(text.trim_end().ends_with("data: [DONE]"), "{text}");
@@ -946,7 +950,7 @@ async fn sidecar_stalled_non_stream_body_aborts() {
     // error (connection abort), never a silently truncated body.
     use futures_util::StreamExt;
     let router = Router::new().route(
-        "/api/v1/fatwa/ask",
+        "/api/v1/voice/ask",
         post(|| async {
             let stream = futures_util::stream::unfold(0u8, |i| async move {
                 match i {
@@ -975,7 +979,7 @@ async fn sidecar_stalled_non_stream_body_aborts() {
     let env = Env::sqlite_with(config).await;
     let res = env
         .router()
-        .oneshot(fatwa_post("/api/v1/fatwa/ask"))
+        .oneshot(fatwa_post("/api/v1/voice/ask"))
         .await
         .expect("oneshot");
     let mut stream = res.into_body().into_data_stream();
@@ -1006,9 +1010,9 @@ async fn sidecar_connect_timeout_is_short_and_separate() {
     config.sidecar_connect_timeout_secs = 1;
     let env = Env::sqlite_with(config).await;
     let started = std::time::Instant::now();
-    let (status, body) = env.call(fatwa_post("/api/v1/fatwa/ask")).await;
+    let (status, body) = env.call(fatwa_post("/api/v1/voice/ask")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(err_code(&body), "fatwa_ask_unavailable");
+    assert_eq!(err_code(&body), "voice_stt_unavailable");
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "connect bound, not the 30 s route bound: {:?}",

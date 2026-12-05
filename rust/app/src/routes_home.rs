@@ -7,9 +7,9 @@
 //! published fatwas, public library items, active public courses and
 //! published CMS pages — scored in Rust exactly like `service.search`
 //! (prefix > substring, title > body, recency ≤0.15 over 180 days,
-//! course popularity ≤0.15; the fatwa semantic boost stays inactive:
-//! it only fires when the embedding provider is not `"hash"`, and no
-//! real provider is ported — see ADR-018).
+//! course popularity ≤0.15; plus the fatwa semantic boost ≤0.3, which
+//! fires only when the resolved embedding provider is not `"hash"` —
+//! P5, ADR-193).
 //! `PUT /api/v1/admin/home/sections/{key}/data`
 //! (`platform.settings`): replace a section's `data` payload.
 
@@ -253,6 +253,72 @@ impl Hit {
     }
 }
 
+/// `_SEMANTIC_MAX`.
+const SEMANTIC_MAX: f64 = 0.3;
+
+/// `_apply_semantic_boost`: fatwa hits get `+0.3 × best semantic` of
+/// their RAG chunks (`source_ref.id` = the submission id) — only with a
+/// real provider, never `hash`. Like Python, provider/retrieval errors
+/// are not swallowed.
+async fn apply_semantic_boost(state: &AppState, query: &str, hits: &mut [Hit]) -> ApiResult<()> {
+    let fatwa_ids: std::collections::HashSet<String> = hits
+        .iter()
+        .filter(|h| h.hit_type == "fatwa")
+        .map(|h| h.id.clone())
+        .collect();
+    if fatwa_ids.is_empty() {
+        return Ok(());
+    }
+    let provider = crate::embeddings::current_provider(state).await?;
+    if provider.name() == "hash" {
+        return Ok(());
+    }
+    let scored =
+        crate::embeddings::search_chunks_with(state, &provider, query, 10, "fatwa", None, None)
+            .await?;
+    if scored.is_empty() {
+        return Ok(());
+    }
+    let db = state.db_or_500()?;
+    let placeholders = vec!["?"; scored.len()].join(", ");
+    let args: Vec<crate::db::Arg> = scored.iter().map(|c| c.chunk_id.into_arg()).collect();
+    let rows = db
+        .fetch_all(
+            &format!(
+                "SELECT id, source_ref FROM fiqh_knowledge_chunks WHERE id IN ({placeholders})"
+            ),
+            &args,
+        )
+        .await?;
+    let mut ref_by_chunk: HashMap<Uuid, Option<String>> = HashMap::new();
+    for r in rows {
+        let id: Uuid = r.try_get("id")?;
+        let sref: Option<Value> = r.try_get("source_ref")?;
+        if let Some(Value::Object(o)) = sref {
+            ref_by_chunk.insert(id, o.get("id").and_then(|v| v.as_str().map(str::to_string)));
+        }
+    }
+    let mut best: HashMap<String, f64> = HashMap::new();
+    for s in &scored {
+        if let Some(Some(r)) = ref_by_chunk.get(&s.chunk_id) {
+            if fatwa_ids.contains(r) {
+                let e = best.entry(r.clone()).or_insert(0.0);
+                if s.semantic > *e {
+                    *e = s.semantic;
+                }
+            }
+        }
+    }
+    for h in hits.iter_mut() {
+        if h.hit_type == "fatwa" {
+            if let Some(b) = best.get(&h.id) {
+                h.score = crate::embeddings::py_round(h.score + SEMANTIC_MAX * b, 4);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `GET /api/v1/search?q&...&type&limit`.
 pub async fn search(State(state): State<AppState>, uri: Uri) -> ApiResult<Json<Value>> {
     let params = parse_query(&uri);
@@ -408,9 +474,6 @@ pub async fn search(State(state): State<AppState>, uri: Uri) -> ApiResult<Json<V
                 score,
             });
         }
-        // Semantic boost: inactive — no real embedding provider is
-        // ported (the Python default provider is "hash", which the
-        // Python code itself skips). See ADR-018.
     }
 
     // library (published, public)
@@ -568,6 +631,10 @@ pub async fn search(State(state): State<AppState>, uri: Uri) -> ApiResult<Json<V
                 score,
             });
         }
+    }
+
+    if result_type.is_none() || result_type == Some("fatwa") {
+        apply_semantic_boost(&state, crate::embeddings::py_strip(&q), &mut hits).await?;
     }
 
     hits.sort_by(|a, b| {
