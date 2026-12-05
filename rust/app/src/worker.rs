@@ -27,7 +27,10 @@ use crate::Config;
 
 /// Queues selected by `WORKER_QUEUES` (comma list; `none` = no consumer).
 pub fn selected_queues(raw: Option<&str>) -> Result<Vec<QueueSpec>, String> {
-    let raw = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("notifications,analytics");
+    let raw = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("notifications,analytics");
     if raw.eq_ignore_ascii_case("none") {
         return Ok(Vec::new());
     }
@@ -52,13 +55,14 @@ pub fn selected_queues(raw: Option<&str>) -> Result<Vec<QueueSpec>, String> {
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
-        let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-                return;
-            }
-        };
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(s) => s,
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                    return;
+                }
+            };
         tokio::select! {
             _ = term.recv() => {}
             _ = tokio::signal::ctrl_c() => {}
@@ -101,7 +105,12 @@ pub async fn run(config: Config) -> i32 {
     let mut handles = Vec::new();
 
     let poll = Duration::from_secs_f64(config.dispatcher_poll_interval.max(0.05));
-    handles.push(tokio::spawn(dispatcher::run_dispatcher(db.clone(), bus.clone(), poll, stop_rx.clone())));
+    handles.push(tokio::spawn(dispatcher::run_dispatcher(
+        db.clone(),
+        bus.clone(),
+        poll,
+        stop_rx.clone(),
+    )));
 
     match (&bus, queues.is_empty()) {
         (_, true) => tracing::info!("arq consumer: WORKER_QUEUES=none — no queue consumed"),
@@ -164,8 +173,14 @@ mod tests {
     #[test]
     fn queue_selection() {
         let names = |v: Vec<QueueSpec>| v.into_iter().map(|q| q.name).collect::<Vec<_>>();
-        assert_eq!(names(selected_queues(None).unwrap()), vec!["notifications", "analytics"]);
-        assert_eq!(names(selected_queues(Some("analytics")).unwrap()), vec!["analytics"]);
+        assert_eq!(
+            names(selected_queues(None).unwrap()),
+            vec!["notifications", "analytics"]
+        );
+        assert_eq!(
+            names(selected_queues(Some("analytics")).unwrap()),
+            vec!["analytics"]
+        );
         assert!(selected_queues(Some("none")).unwrap().is_empty());
         assert!(selected_queues(Some("media")).is_err());
     }

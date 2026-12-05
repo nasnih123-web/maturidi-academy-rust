@@ -90,11 +90,9 @@ pub fn from_value(v: &serde_json::Value) -> PyJson {
         }
         serde_json::Value::String(s) => PyJson::Str(s.clone()),
         serde_json::Value::Array(a) => PyJson::List(a.iter().map(from_value).collect()),
-        serde_json::Value::Object(m) => PyJson::Dict(
-            m.iter()
-                .map(|(k, v)| (k.clone(), from_value(v)))
-                .collect(),
-        ),
+        serde_json::Value::Object(m) => {
+            PyJson::Dict(m.iter().map(|(k, v)| (k.clone(), from_value(v))).collect())
+        }
     }
 }
 
@@ -248,7 +246,9 @@ impl Parser<'_> {
                         b't' => out.push('\t'),
                         b'u' => {
                             let mut cp = self.hex4()?;
-                            if (0xD800..0xDC00).contains(&cp) && self.src[self.i..].starts_with("\\u") {
+                            if (0xD800..0xDC00).contains(&cp)
+                                && self.src[self.i..].starts_with("\\u")
+                            {
                                 let save = self.i;
                                 self.i += 2;
                                 let lo = self.hex4()?;
@@ -470,8 +470,9 @@ mod tests {
 
     #[test]
     fn dumps_matches_python_layout() {
-        let v = loads(r#"{"b": 1, "a": [1.0, 2e3, "x\u00e9\n", null, true], "c": {"d": -0}, "b": 7}"#)
-            .unwrap();
+        let v =
+            loads(r#"{"b": 1, "a": [1.0, 2e3, "x\u00e9\n", null, true], "c": {"d": -0}, "b": 7}"#)
+                .unwrap();
         assert_eq!(
             dumps(&v),
             "{\"b\": 7, \"a\": [1.0, 2000.0, \"xé\\n\", null, true], \"c\": {\"d\": 0}}"
@@ -481,7 +482,10 @@ mod tests {
     #[test]
     fn big_ints_stay_exact_and_control_chars_escape() {
         let v = loads("[123456789012345678901234567890, \"\\u0001\\u001f\u{2028}\"]").unwrap();
-        assert_eq!(dumps(&v), "[123456789012345678901234567890, \"\\u0001\\u001f\u{2028}\"]");
+        assert_eq!(
+            dumps(&v),
+            "[123456789012345678901234567890, \"\\u0001\\u001f\u{2028}\"]"
+        );
     }
 
     #[test]

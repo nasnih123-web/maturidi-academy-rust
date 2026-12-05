@@ -41,7 +41,9 @@ fn test_config() -> Config {
 
 async fn sqlite() -> Db {
     let db = Db::connect("sqlite://:memory:").await.expect("sqlite");
-    maturidi_api_rs::init_test_schema(&db).await.expect("schema");
+    maturidi_api_rs::init_test_schema(&db)
+        .await
+        .expect("schema");
     db
 }
 
@@ -69,7 +71,12 @@ async fn event_state(db: &Db, id: Uuid) -> (i64, bool, bool, bool) {
     let processed: Option<DateTime<Utc>> = row.try_get("processed_at").unwrap();
     let failed: Option<DateTime<Utc>> = row.try_get("failed_at").unwrap();
     let claimed: Option<DateTime<Utc>> = row.try_get("claimed_at").unwrap();
-    (retry, processed.is_some(), failed.is_some(), claimed.is_some())
+    (
+        retry,
+        processed.is_some(),
+        failed.is_some(),
+        claimed.is_some(),
+    )
 }
 
 /// Live CPython check: `json.dumps(json.loads(s), ensure_ascii=False)`.
@@ -86,7 +93,10 @@ fn cpython_dumps(s: &str) -> Option<String> {
             child.stdin.take()?.write_all(s.as_bytes()).ok()?;
             child.wait_with_output().ok()
         })?;
-    out.status.success().then(|| String::from_utf8(out.stdout).ok()).flatten()
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).ok())
+        .flatten()
 }
 
 const TRICKY: &[&str] = &[
@@ -118,7 +128,9 @@ async fn p2_dispatch_publishes_python_bytes_and_marks_processed() {
     let created = Utc::now() - chrono::Duration::seconds(5);
     let id = insert_event(&db, TRICKY[0], created).await;
     let bus = Bus::memory();
-    let n = dispatcher::dispatch_once(&db, &bus, "test-worker").await.expect("dispatch");
+    let n = dispatcher::dispatch_once(&db, &bus, "test-worker")
+        .await
+        .expect("dispatch");
     assert_eq!(n, 1);
     let published = bus.published();
     assert_eq!(published.len(), 1);
@@ -131,12 +143,20 @@ async fn p2_dispatch_publishes_python_bytes_and_marks_processed() {
     );
     assert_eq!(published[0], expected);
     if let Some(py) = cpython_dumps(&expected) {
-        assert_eq!(published[0], py, "whole message must survive a CPython round trip unchanged");
+        assert_eq!(
+            published[0], py,
+            "whole message must survive a CPython round trip unchanged"
+        );
     }
     let (retry, processed, failed, claimed) = event_state(&db, id).await;
     assert_eq!((retry, processed, failed, claimed), (0, true, false, false));
     // Processed events are never claimed again.
-    assert_eq!(dispatcher::dispatch_once(&db, &bus, "test-worker").await.unwrap(), 0);
+    assert_eq!(
+        dispatcher::dispatch_once(&db, &bus, "test-worker")
+            .await
+            .unwrap(),
+        0
+    );
     assert_eq!(bus.published().len(), 1);
 }
 
@@ -145,17 +165,26 @@ async fn p2_publish_failure_backs_off_then_dead_letters() {
     let db = sqlite().await;
     let id = insert_event(&db, "{}", Utc::now() - chrono::Duration::hours(1)).await;
     let failing = Bus::Failing;
-    assert_eq!(dispatcher::dispatch_once(&db, &failing, "w").await.unwrap(), 0);
+    assert_eq!(
+        dispatcher::dispatch_once(&db, &failing, "w").await.unwrap(),
+        0
+    );
     assert_eq!(event_state(&db, id).await, (1, false, false, false));
     // Retry 1 is due 2 s after last_attempt_at, not after created_at
     // (Pass 4 / C1): an immediate second cycle only releases the claim.
-    assert_eq!(dispatcher::dispatch_once(&db, &failing, "w").await.unwrap(), 0);
+    assert_eq!(
+        dispatcher::dispatch_once(&db, &failing, "w").await.unwrap(),
+        0
+    );
     assert_eq!(event_state(&db, id).await, (1, false, false, false));
     // Walk the remaining attempts by moving last_attempt_at into the past.
     for expected_retry in 2..=5 {
         db.execute(
             "UPDATE domain_events SET last_attempt_at = ? WHERE event_id = ?",
-            &[(Utc::now() - chrono::Duration::seconds(400)).into_arg(), id.into_arg()],
+            &[
+                (Utc::now() - chrono::Duration::seconds(400)).into_arg(),
+                id.into_arg(),
+            ],
         )
         .await
         .unwrap();
@@ -163,7 +192,11 @@ async fn p2_publish_failure_backs_off_then_dead_letters() {
         let (retry, processed, failed, claimed) = event_state(&db, id).await;
         assert_eq!(retry, expected_retry);
         assert!(!processed && !claimed);
-        assert_eq!(failed, expected_retry >= dispatcher::MAX_RETRIES, "dead-letter exactly at 5");
+        assert_eq!(
+            failed,
+            expected_retry >= dispatcher::MAX_RETRIES,
+            "dead-letter exactly at 5"
+        );
     }
     // A dead-lettered event is never claimed again, even by a healthy bus.
     let ok = Bus::memory();
@@ -180,7 +213,10 @@ async fn p2_claims_are_exclusive_until_the_ttl() {
     }
     let a = dispatcher::claim_batch(&db, "A", now).await;
     assert_eq!(a.len(), 3);
-    assert!(dispatcher::claim_batch(&db, "B", now).await.is_empty(), "fresh claims are exclusive");
+    assert!(
+        dispatcher::claim_batch(&db, "B", now).await.is_empty(),
+        "fresh claims are exclusive"
+    );
     // A dead dispatcher's claim expires after CLAIM_TTL_SECONDS.
     let later = now + chrono::Duration::seconds(dispatcher::CLAIM_TTL_SECONDS + 1);
     assert_eq!(dispatcher::claim_batch(&db, "B", later).await.len(), 3);
@@ -193,7 +229,9 @@ async fn p2_dev_without_redis_gets_memory_bus_other_envs_refuse() {
         dispatcher::create_event_bus("dev", dead).await,
         Ok(Bus::Memory(_))
     ));
-    assert!(dispatcher::create_event_bus("production", dead).await.is_err());
+    assert!(dispatcher::create_event_bus("production", dead)
+        .await
+        .is_err());
     assert!(dispatcher::create_event_bus("staging", dead).await.is_err());
 }
 
@@ -228,7 +266,9 @@ async fn p2_islamic_calendar_cycle_publishes_and_activates_theme() {
         .await
         .expect("insert islamic event");
     }
-    let out = crons::run_islamic_calendar_cycle(&db, &config, None).await.expect("cycle");
+    let out = crons::run_islamic_calendar_cycle(&db, &config, None)
+        .await
+        .expect("cycle");
     assert_eq!(out["published"], json!([auto.to_string()]));
     assert_eq!(out["theme"]["action"], "activated");
     assert_eq!(out["theme"]["event_id"], auto.to_string());
@@ -240,15 +280,24 @@ async fn p2_islamic_calendar_cycle_publishes_and_activates_theme() {
         )
         .await
         .unwrap();
-    assert_eq!(row.try_get::<String, _>("workflow_status").unwrap(), "published");
+    assert_eq!(
+        row.try_get::<String, _>("workflow_status").unwrap(),
+        "published"
+    );
     assert_eq!(row.try_get::<i64, _>("version").unwrap(), 2);
     let waiting_status: String = db
-        .fetch_one("SELECT workflow_status FROM islamic_events WHERE id = ?", &[waiting.into_arg()])
+        .fetch_one(
+            "SELECT workflow_status FROM islamic_events WHERE id = ?",
+            &[waiting.into_arg()],
+        )
         .await
         .unwrap()
         .try_get("workflow_status")
         .unwrap();
-    assert_eq!(waiting_status, "draft", "needs_admin_confirmation waits for an admin");
+    assert_eq!(
+        waiting_status, "draft",
+        "needs_admin_confirmation waits for an admin"
+    );
     let events = db
         .fetch_all(
             "SELECT event_type, source_client FROM domain_events WHERE aggregate_type = 'islamic_event' ORDER BY created_at",
@@ -258,17 +307,30 @@ async fn p2_islamic_calendar_cycle_publishes_and_activates_theme() {
         .unwrap();
     let kinds: Vec<(String, String)> = events
         .iter()
-        .map(|r| (r.try_get("event_type").unwrap(), r.try_get("source_client").unwrap()))
+        .map(|r| {
+            (
+                r.try_get("event_type").unwrap(),
+                r.try_get("source_client").unwrap(),
+            )
+        })
         .collect();
     assert_eq!(
         kinds,
         vec![
-            ("islamic_event.auto_published".to_string(), "cron".to_string()),
-            ("islamic_event.theme_activated".to_string(), "cron".to_string()),
+            (
+                "islamic_event.auto_published".to_string(),
+                "cron".to_string()
+            ),
+            (
+                "islamic_event.theme_activated".to_string(),
+                "cron".to_string()
+            ),
         ]
     );
     // Idempotent: a second run the same day changes nothing.
-    let again = crons::run_islamic_calendar_cycle(&db, &config, None).await.unwrap();
+    let again = crons::run_islamic_calendar_cycle(&db, &config, None)
+        .await
+        .unwrap();
     assert_eq!(again["published"], json!([]));
     assert_eq!(again["theme"]["action"], "unchanged");
 }
@@ -276,7 +338,9 @@ async fn p2_islamic_calendar_cycle_publishes_and_activates_theme() {
 #[tokio::test]
 async fn p2_task_due_soon_cron_returns_the_python_dict() {
     let db = sqlite().await;
-    let out = crons::run_task_due_soon(&db, &test_config()).await.expect("due soon");
+    let out = crons::run_task_due_soon(&db, &test_config())
+        .await
+        .expect("due soon");
     assert_eq!(out, json!({"scanned": 0, "notified": 0}));
 }
 
@@ -313,8 +377,13 @@ async fn p2_build_status_sync_against_a_mock_github() {
     let client = reqwest::Client::new();
     // Unconfigured provider: nothing is touched.
     std::env::remove_var("GITHUB_DISPATCH_TOKEN");
-    let out = crons::sync_build_requests(&db, &client, &base).await.unwrap();
-    assert_eq!(out, json!({"provider_configured": false, "checked": 0, "updated": 0}));
+    let out = crons::sync_build_requests(&db, &client, &base)
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        json!({"provider_configured": false, "checked": 0, "updated": 0})
+    );
     std::env::set_var("GITHUB_DISPATCH_TOKEN", "test-token-not-real");
     std::env::set_var("GITHUB_REPO", "owner/repo");
     let with_run = Uuid::new_v4();
@@ -329,8 +398,13 @@ async fn p2_build_status_sync_against_a_mock_github() {
         .await
         .unwrap();
     }
-    let out = crons::sync_build_requests(&db, &client, &base).await.unwrap();
-    assert_eq!(out, json!({"provider_configured": true, "checked": 2, "updated": 2}));
+    let out = crons::sync_build_requests(&db, &client, &base)
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        json!({"provider_configured": true, "checked": 2, "updated": 2})
+    );
     let row = db
         .fetch_one(
             "SELECT status, provider_run_url, artifact_name, finished_at FROM build_requests WHERE id = ?",
@@ -339,8 +413,14 @@ async fn p2_build_status_sync_against_a_mock_github() {
         .await
         .unwrap();
     assert_eq!(row.try_get::<String, _>("status").unwrap(), "completed");
-    assert_eq!(row.try_get::<String, _>("artifact_name").unwrap(), "app-release");
-    assert!(row.try_get::<Option<DateTime<Utc>>, _>("finished_at").unwrap().is_some());
+    assert_eq!(
+        row.try_get::<String, _>("artifact_name").unwrap(),
+        "app-release"
+    );
+    assert!(row
+        .try_get::<Option<DateTime<Utc>>, _>("finished_at")
+        .unwrap()
+        .is_some());
     let row = db
         .fetch_one(
             "SELECT status, provider_run_id FROM build_requests WHERE id = ?",
@@ -361,8 +441,16 @@ async fn p2_ws_ticket_cleanup_keeps_live_and_fresh_tickets() {
     let rows = [
         ("expired", now - chrono::Duration::minutes(1), None),
         ("live", now + chrono::Duration::minutes(5), None),
-        ("used-fresh", now + chrono::Duration::minutes(5), Some(now - chrono::Duration::minutes(10))),
-        ("used-old", now + chrono::Duration::hours(5), Some(now - chrono::Duration::hours(2))),
+        (
+            "used-fresh",
+            now + chrono::Duration::minutes(5),
+            Some(now - chrono::Duration::minutes(10)),
+        ),
+        (
+            "used-old",
+            now + chrono::Duration::hours(5),
+            Some(now - chrono::Duration::hours(2)),
+        ),
     ];
     for (hash, expires, used) in rows {
         db.execute(
@@ -379,7 +467,12 @@ async fn p2_ws_ticket_cleanup_keeps_live_and_fresh_tickets() {
         .await
         .unwrap();
     }
-    assert_eq!(maintenance::purge_expired_ws_tickets(&db, now).await.unwrap(), 2);
+    assert_eq!(
+        maintenance::purge_expired_ws_tickets(&db, now)
+            .await
+            .unwrap(),
+        2
+    );
     let left: HashSet<String> = db
         .fetch_all("SELECT ticket_hash FROM ws_tickets", &[])
         .await
@@ -387,15 +480,23 @@ async fn p2_ws_ticket_cleanup_keeps_live_and_fresh_tickets() {
         .iter()
         .map(|r| r.try_get("ticket_hash").unwrap())
         .collect();
-    assert_eq!(left, HashSet::from(["live".to_string(), "used-fresh".to_string()]));
+    assert_eq!(
+        left,
+        HashSet::from(["live".to_string(), "used-fresh".to_string()])
+    );
 }
 
 #[tokio::test]
 async fn p2_hifz_retention_defaults_off_dry_run_then_purge() {
     let db = sqlite().await;
     let config = test_config();
-    let policy = maintenance::get_retention_policy(&db, &config).await.unwrap();
-    assert!(policy.values().all(Option::is_none), "every key defaults to null (no deletion)");
+    let policy = maintenance::get_retention_policy(&db, &config)
+        .await
+        .unwrap();
+    assert!(
+        policy.values().all(Option::is_none),
+        "every key defaults to null (no deletion)"
+    );
     let now = Utc::now();
     let old = now - chrono::Duration::days(40);
     let user = Uuid::new_v4();
@@ -419,13 +520,24 @@ async fn p2_hifz_retention_defaults_off_dry_run_then_purge() {
     .unwrap();
     let mut policy: BTreeMap<String, Option<i64>> = policy;
     policy.insert("quran.hifz_retention.attempts_days".to_string(), Some(30));
-    let dry = maintenance::purge_expired_hifz_data(&db, &policy, true, now).await.unwrap();
-    let get = |c: &maintenance::RetentionCounts, k: &str| c.iter().find(|(n, _)| *n == k).map(|(_, v)| *v).unwrap();
+    let dry = maintenance::purge_expired_hifz_data(&db, &policy, true, now)
+        .await
+        .unwrap();
+    let get = |c: &maintenance::RetentionCounts, k: &str| {
+        c.iter().find(|(n, _)| *n == k).map(|(_, v)| *v).unwrap()
+    };
     assert_eq!(get(&dry, "hifz_attempts"), 1);
     assert_eq!(get(&dry, "hifz_mistakes"), 1);
-    let n: i64 = db.fetch_one("SELECT count(*) AS n FROM hifz_attempts", &[]).await.unwrap().try_get("n").unwrap();
+    let n: i64 = db
+        .fetch_one("SELECT count(*) AS n FROM hifz_attempts", &[])
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
     assert_eq!(n, 2, "dry run deletes nothing");
-    let real = maintenance::purge_expired_hifz_data(&db, &policy, false, now).await.unwrap();
+    let real = maintenance::purge_expired_hifz_data(&db, &policy, false, now)
+        .await
+        .unwrap();
     assert_eq!(real, dry);
     let left: Vec<Uuid> = db
         .fetch_all("SELECT id FROM hifz_attempts", &[])
@@ -456,7 +568,11 @@ async fn key_usage(db: &Db, key_hash: &str) -> (String, i64, bool) {
         .await
         .unwrap();
     let last: Option<DateTime<Utc>> = row.try_get("last_used_at").unwrap();
-    (row.try_get("quota_period").unwrap(), row.try_get("used_this_month").unwrap(), last.is_some())
+    (
+        row.try_get("quota_period").unwrap(),
+        row.try_get("used_this_month").unwrap(),
+        last.is_some(),
+    )
 }
 
 #[tokio::test]
@@ -471,8 +587,14 @@ async fn p2_inprocess_usage_counter_flushes_deltas() {
     counter.refund("kh-inproc", "2026-12").await;
     assert_eq!(counter.hit("kh-rollover", "2026-12", 0).await, 1);
     assert_eq!(counter.flush(&db).await.unwrap(), 2);
-    assert_eq!(key_usage(&db, "kh-inproc").await, ("2026-12".to_string(), 12, true));
-    assert_eq!(key_usage(&db, "kh-rollover").await, ("2026-12".to_string(), 1, true));
+    assert_eq!(
+        key_usage(&db, "kh-inproc").await,
+        ("2026-12".to_string(), 12, true)
+    );
+    assert_eq!(
+        key_usage(&db, "kh-rollover").await,
+        ("2026-12".to_string(), 1, true)
+    );
     // Drained: a second flush writes nothing.
     assert_eq!(counter.flush(&db).await.unwrap(), 0);
 }
@@ -494,11 +616,18 @@ fn p2_cron_registry_matches_the_original() {
 // --- Redis (REDIS_URL) --------------------------------------------------------
 
 fn redis_url() -> Option<String> {
-    std::env::var("REDIS_URL").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    std::env::var("REDIS_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn unique(prefix: &str) -> String {
-    format!("{prefix}-{}-{}", std::process::id(), Uuid::new_v4().simple())
+    format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    )
 }
 
 #[tokio::test]
@@ -514,9 +643,16 @@ async fn p2_redis_publish_reaches_a_subscriber_byte_identical() {
     let db = sqlite().await;
     let created = Utc::now() - chrono::Duration::seconds(3);
     insert_event(&db, TRICKY[2], created).await;
-    let bus = dispatcher::create_event_bus("production", &url).await.expect("redis bus");
+    let bus = dispatcher::create_event_bus("production", &url)
+        .await
+        .expect("redis bus");
     assert!(matches!(bus, Bus::Redis(_)));
-    assert_eq!(dispatcher::dispatch_once(&db, &bus, "redis-test").await.unwrap(), 1);
+    assert_eq!(
+        dispatcher::dispatch_once(&db, &bus, "redis-test")
+            .await
+            .unwrap(),
+        1
+    );
     let mut stream = pubsub.on_message();
     let msg = tokio::time::timeout(Duration::from_secs(5), stream.next())
         .await
@@ -525,14 +661,19 @@ async fn p2_redis_publish_reaches_a_subscriber_byte_identical() {
     let got: Vec<u8> = msg.get_payload_bytes().to_vec();
     let text = String::from_utf8(got).unwrap();
     assert!(text.starts_with("{\"event_id\": \""));
-    assert!(text.contains(&format!("\"payload\": {}", pyjson::dumps(&pyjson::loads(TRICKY[2]).unwrap()))));
+    assert!(text.contains(&format!(
+        "\"payload\": {}",
+        pyjson::dumps(&pyjson::loads(TRICKY[2]).unwrap())
+    )));
     if let Some(py) = cpython_dumps(&text) {
         assert_eq!(text, py);
     }
 }
 
 async fn redis_conn(url: &str) -> redis::aio::ConnectionManager {
-    dispatcher::redis_manager(url, Duration::from_secs(2)).await.expect("redis")
+    dispatcher::redis_manager(url, Duration::from_secs(2))
+        .await
+        .expect("redis")
 }
 
 fn leak(s: String) -> &'static str {
@@ -541,7 +682,12 @@ fn leak(s: String) -> &'static str {
 
 async fn wait_gone(conn: &mut redis::aio::ConnectionManager, queue: &str, id: &str) {
     for _ in 0..100 {
-        let score: Option<f64> = redis::cmd("ZSCORE").arg(queue).arg(id).query_async(conn).await.unwrap();
+        let score: Option<f64> = redis::cmd("ZSCORE")
+            .arg(queue)
+            .arg(id)
+            .query_async(conn)
+            .await
+            .unwrap();
         if score.is_none() {
             return;
         }
@@ -568,36 +714,97 @@ async fn p2_redis_arq_consumer_runs_crons_and_fails_unknown_jobs() {
     };
     // Consumer half first, as a follower (no cron scheduling in its heartbeats).
     let follower = Arc::new(AtomicBool::new(false));
-    let spec = QueueSpec { name: queue, max_jobs: 2, max_tries: 5, job_timeout_s: 30 };
-    let cron = CronSpec { name: cron_name, queue, func: CronFn::TaskDueSoon, hour: None, minute: None };
-    let mut worker = QueueWorker::with_functions(spec, conn.clone(), ctx.clone(), follower, vec![cron.clone()]);
+    let spec = QueueSpec {
+        name: queue,
+        max_jobs: 2,
+        max_tries: 5,
+        job_timeout_s: 30,
+    };
+    let cron = CronSpec {
+        name: cron_name,
+        queue,
+        func: CronFn::TaskDueSoon,
+        hour: None,
+        minute: None,
+    };
+    let mut worker = QueueWorker::with_functions(
+        spec,
+        conn.clone(),
+        ctx.clone(),
+        follower,
+        vec![cron.clone()],
+    );
 
     // 1) a cron job, enqueued exactly like arq's run_cron (unique id).
     let job_id = format!("{cron_name}:1");
-    assert!(arq_worker::enqueue_unique(&mut conn, queue, cron_name, &job_id, None).await.unwrap());
     assert!(
-        !arq_worker::enqueue_unique(&mut conn, queue, cron_name, &job_id, None).await.unwrap(),
+        arq_worker::enqueue_unique(&mut conn, queue, cron_name, &job_id, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !arq_worker::enqueue_unique(&mut conn, queue, cron_name, &job_id, None)
+            .await
+            .unwrap(),
         "same _job_id is refused"
     );
     worker.poll_iteration().await.unwrap();
     wait_gone(&mut conn, queue, &job_id).await;
-    let job_exists: bool = redis::cmd("EXISTS").arg(format!("arq:job:{job_id}")).query_async(&mut conn).await.unwrap();
+    let job_exists: bool = redis::cmd("EXISTS")
+        .arg(format!("arq:job:{job_id}"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
     assert!(!job_exists);
-    let pttl: i64 = redis::cmd("PTTL").arg(format!("arq:in-progress:{job_id}")).query_async(&mut conn).await.unwrap();
-    assert!(pttl > 0 && pttl <= 60_000, "cron keeps in-progress for 60 s, got {pttl}");
-    let result_exists: bool = redis::cmd("EXISTS").arg(format!("arq:result:{job_id}")).query_async(&mut conn).await.unwrap();
+    let pttl: i64 = redis::cmd("PTTL")
+        .arg(format!("arq:in-progress:{job_id}"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!(
+        pttl > 0 && pttl <= 60_000,
+        "cron keeps in-progress for 60 s, got {pttl}"
+    );
+    let result_exists: bool = redis::cmd("EXISTS")
+        .arg(format!("arq:result:{job_id}"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
     assert!(!result_exists, "crons keep no result (keep_result=0)");
-    let health: String = redis::cmd("GET").arg(format!("{queue}:health-check")).query_async(&mut conn).await.unwrap();
-    assert!(health.contains("j_complete=") && health.contains("queued="), "{health}");
+    let health: String = redis::cmd("GET")
+        .arg(format!("{queue}:health-check"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!(
+        health.contains("j_complete=") && health.contains("queued="),
+        "{health}"
+    );
 
     // 2) a job written by CPython (protocol 4) for a function this queue lacks.
     let bad_id = unique("p2bad");
     let python_job: &[u8] = b"\x80\x04\x956\x00\x00\x00\x00\x00\x00\x00}\x94(\x8c\x01t\x94N\x8c\x01f\x94\x8c\x0dtask-due-soon\x94\x8c\x01a\x94)\x8c\x01k\x94}\x94\x8c\x02et\x94\x8a\x06{\x98\xa8\xe6\x9a\x01u.";
-    let _: () = redis::cmd("PSETEX").arg(format!("arq:job:{bad_id}")).arg(60_000).arg(python_job).query_async(&mut conn).await.unwrap();
-    let _: () = redis::cmd("ZADD").arg(queue).arg(arq_worker::timestamp_ms()).arg(&bad_id).query_async(&mut conn).await.unwrap();
+    let _: () = redis::cmd("PSETEX")
+        .arg(format!("arq:job:{bad_id}"))
+        .arg(60_000)
+        .arg(python_job)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let _: () = redis::cmd("ZADD")
+        .arg(queue)
+        .arg(arq_worker::timestamp_ms())
+        .arg(&bad_id)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
     worker.poll_iteration().await.unwrap();
     wait_gone(&mut conn, queue, &bad_id).await;
-    let raw: Vec<u8> = redis::cmd("GET").arg(format!("arq:result:{bad_id}")).query_async(&mut conn).await.unwrap();
+    let raw: Vec<u8> = redis::cmd("GET")
+        .arg(format!("arq:result:{bad_id}"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
     let result = pickle::loads(&raw).expect("result pickle");
     assert_eq!(result.get("s"), Some(&Pv::Bool(false)));
     assert_eq!(result.get("f").and_then(Pv::as_str), Some("task-due-soon"));
@@ -616,22 +823,60 @@ async fn p2_redis_arq_consumer_runs_crons_and_fails_unknown_jobs() {
     let queue = leak(unique("p2sched"));
     let cron = CronSpec { queue, ..cron };
     let leader = Arc::new(AtomicBool::new(true));
-    let spec = QueueSpec { name: queue, ..spec };
-    let mut worker = QueueWorker::with_functions(spec, conn.clone(), ctx, leader.clone(), vec![cron.clone()]);
+    let spec = QueueSpec {
+        name: queue,
+        ..spec
+    };
+    let mut worker =
+        QueueWorker::with_functions(spec, conn.clone(), ctx, leader.clone(), vec![cron.clone()]);
     let t0 = Utc::now().naive_utc();
-    worker.run_cron(t0, Duration::from_millis(500), 2).await.unwrap();
+    worker
+        .run_cron(t0, Duration::from_millis(500), 2)
+        .await
+        .unwrap();
     let next = arq_worker::next_cron(t0, &cron);
-    worker.run_cron(next - chrono::Duration::milliseconds(200), Duration::from_millis(500), 2).await.unwrap();
+    worker
+        .run_cron(
+            next - chrono::Duration::milliseconds(200),
+            Duration::from_millis(500),
+            2,
+        )
+        .await
+        .unwrap();
     let id = format!("{cron_name}:{}", arq_worker::to_unix_ms(&next));
-    let score: Option<f64> = redis::cmd("ZSCORE").arg(queue).arg(&id).query_async(&mut conn).await.unwrap();
+    let score: Option<f64> = redis::cmd("ZSCORE")
+        .arg(queue)
+        .arg(&id)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
     assert!(score.is_some(), "cron {id} enqueued");
     // A follower never schedules.
     leader.store(false, Ordering::Relaxed);
-    let before: i64 = redis::cmd("ZCARD").arg(queue).query_async(&mut conn).await.unwrap();
-    worker.run_cron(next + chrono::Duration::seconds(3), Duration::from_millis(500), 2).await.unwrap();
-    let after: i64 = redis::cmd("ZCARD").arg(queue).query_async(&mut conn).await.unwrap();
+    let before: i64 = redis::cmd("ZCARD")
+        .arg(queue)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    worker
+        .run_cron(
+            next + chrono::Duration::seconds(3),
+            Duration::from_millis(500),
+            2,
+        )
+        .await
+        .unwrap();
+    let after: i64 = redis::cmd("ZCARD")
+        .arg(queue)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
     assert_eq!(before, after);
-    let _: () = redis::cmd("DEL").arg(queue).query_async(&mut conn).await.unwrap();
+    let _: () = redis::cmd("DEL")
+        .arg(queue)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -647,21 +892,49 @@ async fn p2_redis_usage_counter_uses_the_original_keys() {
     assert_eq!(counter.hit(&kh, "2026-12", 5).await, 6);
     assert_eq!(counter.hit(&kh, "2026-12", 5).await, 7);
     let mut conn = redis_conn(&url).await;
-    let live: i64 = redis::cmd("GET").arg(format!("widget_usage:{kh}:2026-12")).query_async(&mut conn).await.unwrap();
+    let live: i64 = redis::cmd("GET")
+        .arg(format!("widget_usage:{kh}:2026-12"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
     assert_eq!(live, 7);
-    let pending: i64 = redis::cmd("HGET").arg("widget_usage:pending").arg(&kh).query_async(&mut conn).await.unwrap();
+    let pending: i64 = redis::cmd("HGET")
+        .arg("widget_usage:pending")
+        .arg(&kh)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
     assert_eq!(pending, 2);
-    let stamp: String = redis::cmd("HGET").arg("widget_usage:last_used").arg(&kh).query_async(&mut conn).await.unwrap();
+    let stamp: String = redis::cmd("HGET")
+        .arg("widget_usage:last_used")
+        .arg(&kh)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
     let (period, ts) = stamp.split_once('|').unwrap();
     assert_eq!(period, "2026-12");
     assert!(ts.parse::<f64>().unwrap() > 1.7e9);
     counter.refund(&kh, "2026-12").await;
     assert!(counter.flush(&db).await.unwrap() >= 1);
     assert_eq!(key_usage(&db, &kh).await, ("2026-12".to_string(), 6, true));
-    let still: Option<i64> = redis::cmd("HGET").arg("widget_usage:pending").arg(&kh).query_async(&mut conn).await.unwrap();
+    let still: Option<i64> = redis::cmd("HGET")
+        .arg("widget_usage:pending")
+        .arg(&kh)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
     assert_eq!(still, None, "pending drained");
-    let _: () = redis::cmd("DEL").arg(format!("widget_usage:{kh}:2026-12")).query_async(&mut conn).await.unwrap();
-    let _: () = redis::cmd("HDEL").arg("widget_usage:last_used").arg(&kh).query_async(&mut conn).await.unwrap();
+    let _: () = redis::cmd("DEL")
+        .arg(format!("widget_usage:{kh}:2026-12"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let _: () = redis::cmd("HDEL")
+        .arg("widget_usage:last_used")
+        .arg(&kh)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
 }
 
 // --- Postgres (WAVE2_PG_URL) ----------------------------------------------------
@@ -673,7 +946,9 @@ async fn p2_pg_smoke_skip_locked_claims_and_leader() {
         return;
     };
     let db = Db::connect(&url).await.expect("postgres connect");
-    db.execute("DROP TABLE IF EXISTS domain_events CASCADE", &[]).await.expect("reset");
+    db.execute("DROP TABLE IF EXISTS domain_events CASCADE", &[])
+        .await
+        .expect("reset");
     // TEST_SCHEMA everywhere else; here only the outbox is needed (on the
     // migrated schema the reset above is a TRUNCATE and this is skipped).
     let exists = db
@@ -687,9 +962,13 @@ async fn p2_pg_smoke_skip_locked_claims_and_leader() {
         .unwrap();
     if exists == 0 {
         let schema = maturidi_api_rs::TEST_SCHEMA;
-        let start = schema.find("CREATE TABLE domain_events").expect("domain_events in TEST_SCHEMA");
+        let start = schema
+            .find("CREATE TABLE domain_events")
+            .expect("domain_events in TEST_SCHEMA");
         let end = start + schema[start..].find(");").unwrap() + 2;
-        db.execute(&schema[start..end], &[]).await.expect("create domain_events");
+        db.execute(&schema[start..end], &[])
+            .await
+            .expect("create domain_events");
     }
     let now = Utc::now();
     for i in 0..60 {
@@ -730,18 +1009,39 @@ async fn p2_pg_smoke_skip_locked_claims_and_leader() {
     assert_eq!(distinct.len(), 60, "no event handed to two dispatchers");
     // Release and dispatch for real through a memory bus: JSONB/JSON text
     // keeps Python's `json.loads` → `json.dumps` bytes.
-    db.execute("UPDATE domain_events SET claimed_by = NULL, claimed_at = NULL", &[]).await.unwrap();
+    db.execute(
+        "UPDATE domain_events SET claimed_by = NULL, claimed_at = NULL",
+        &[],
+    )
+    .await
+    .unwrap();
     let bus = Bus::memory();
-    assert_eq!(dispatcher::dispatch_once(&db, &bus, "pg").await.unwrap(), 60);
-    assert!(bus.published()[0].contains("\"payload\": {\"i\": 0, \"f\": 1.5}") || bus.published()[0].contains("\"payload\": {\"f\": 1.5, \"i\": 0}"));
+    assert_eq!(
+        dispatcher::dispatch_once(&db, &bus, "pg").await.unwrap(),
+        60
+    );
+    assert!(
+        bus.published()[0].contains("\"payload\": {\"i\": 0, \"f\": 1.5}")
+            || bus.published()[0].contains("\"payload\": {\"f\": 1.5, \"i\": 0}")
+    );
 
     // Exactly one advisory-lock leader among two contenders.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let a = Arc::new(AtomicBool::new(false));
     let b = Arc::new(AtomicBool::new(false));
-    let ha = tokio::spawn(arq_worker::run_leader_election(db.clone(), Some(url.clone()), a.clone(), stop_rx.clone()));
+    let ha = tokio::spawn(arq_worker::run_leader_election(
+        db.clone(),
+        Some(url.clone()),
+        a.clone(),
+        stop_rx.clone(),
+    ));
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let hb = tokio::spawn(arq_worker::run_leader_election(db.clone(), Some(url.clone()), b.clone(), stop_rx.clone()));
+    let hb = tokio::spawn(arq_worker::run_leader_election(
+        db.clone(),
+        Some(url.clone()),
+        b.clone(),
+        stop_rx.clone(),
+    ));
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(a.load(Ordering::Relaxed), "first contender leads");
     assert!(!b.load(Ordering::Relaxed), "second contender follows");

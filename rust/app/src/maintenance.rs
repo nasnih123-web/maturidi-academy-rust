@@ -67,14 +67,21 @@ fn as_days(v: &Value) -> Result<Option<i64>, ApiError> {
             .or_else(|| n.as_f64().map(|f| f.trunc() as i64))
             .map(Some)
             .ok_or_else(ApiError::internal),
-        Value::String(s) => s.trim().parse::<i64>().map(Some).map_err(|_| ApiError::internal()),
+        Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| ApiError::internal()),
         Value::Bool(b) => Ok(Some(*b as i64)),
         _ => Err(ApiError::internal()),
     }
 }
 
 /// `get_retention_policy(db)`.
-pub async fn get_retention_policy(db: &Db, config: &Config) -> Result<BTreeMap<String, Option<i64>>, ApiError> {
+pub async fn get_retention_policy(
+    db: &Db,
+    config: &Config,
+) -> Result<BTreeMap<String, Option<i64>>, ApiError> {
     let mut policy = BTreeMap::new();
     for key in RETENTION_KEYS {
         let raw = crate::settings::get_typed_setting(db, config, key, Value::Null).await?;
@@ -173,7 +180,10 @@ pub async fn purge_expired_hifz_data(
         if !test_ids.is_empty() {
             question_ids = ids(
                 db,
-                &format!("SELECT id FROM hifz_test_questions WHERE test_id IN ({})", in_list(test_ids.len())),
+                &format!(
+                    "SELECT id FROM hifz_test_questions WHERE test_id IN ({})",
+                    in_list(test_ids.len())
+                ),
                 &id_args(&test_ids),
             )
             .await?;
@@ -190,7 +200,10 @@ pub async fn purge_expired_hifz_data(
         if !plan_ids.is_empty() {
             item_ids = ids(
                 db,
-                &format!("SELECT id FROM hifz_plan_items WHERE plan_id IN ({})", in_list(plan_ids.len())),
+                &format!(
+                    "SELECT id FROM hifz_plan_items WHERE plan_id IN ({})",
+                    in_list(plan_ids.len())
+                ),
                 &id_args(&plan_ids),
             )
             .await?;
@@ -226,7 +239,10 @@ pub async fn purge_expired_hifz_data(
         ("hifz_tasmi_sessions", tasmi_ids.len()),
     ];
     if dry_run {
-        tracing::info!("hifz retention dry-run: would delete {}", fmt_counts(&counts));
+        tracing::info!(
+            "hifz retention dry-run: would delete {}",
+            fmt_counts(&counts)
+        );
         return Ok(counts);
     }
     // One transaction, in the original's delete order.
@@ -271,7 +287,12 @@ pub fn fmt_counts(counts: &RetentionCounts) -> String {
     )
 }
 
-pub async fn run_hifz_retention_loop(db: Db, config: Config, interval: Duration, dry_run_first: bool) {
+pub async fn run_hifz_retention_loop(
+    db: Db,
+    config: Config,
+    interval: Duration,
+    dry_run_first: bool,
+) {
     let mut first = true;
     loop {
         tokio::time::sleep(interval).await;
@@ -283,7 +304,10 @@ pub async fn run_hifz_retention_loop(db: Db, config: Config, interval: Duration,
         .await;
         match result {
             Ok(counts) if dry => {
-                tracing::info!("hifz retention: first pass dry-run done {}", fmt_counts(&counts))
+                tracing::info!(
+                    "hifz retention: first pass dry-run done {}",
+                    fmt_counts(&counts)
+                )
             }
             Ok(counts) if counts.iter().any(|(_, n)| *n > 0) => {
                 tracing::info!("hifz retention: purged {}", fmt_counts(&counts))

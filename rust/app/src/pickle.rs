@@ -26,7 +26,11 @@ pub enum Pv {
     Dict(Vec<(Pv, Pv)>),
     Set(Vec<Pv>),
     /// `module.name(*args)` — written as GLOBAL + args + REDUCE.
-    Instance { module: String, name: String, args: Vec<Pv> },
+    Instance {
+        module: String,
+        name: String,
+        args: Vec<Pv>,
+    },
 }
 
 impl Pv {
@@ -49,7 +53,10 @@ impl Pv {
     /// `d[key]` for a str key.
     pub fn get(&self, key: &str) -> Option<&Pv> {
         match self {
-            Pv::Dict(items) => items.iter().find(|(k, _)| k.as_str() == Some(key)).map(|(_, v)| v),
+            Pv::Dict(items) => items
+                .iter()
+                .find(|(k, _)| k.as_str() == Some(key))
+                .map(|(_, v)| v),
             _ => None,
         }
     }
@@ -64,7 +71,10 @@ impl Pv {
             Pv::Str(s) => format!("'{s}'"),
             Pv::Bytes(b) => format!("b<{} bytes>", b.len()),
             Pv::Tuple(v) | Pv::List(v) | Pv::Set(v) => {
-                format!("[{}]", v.iter().map(Pv::repr).collect::<Vec<_>>().join(", "))
+                format!(
+                    "[{}]",
+                    v.iter().map(Pv::repr).collect::<Vec<_>>().join(", ")
+                )
             }
             Pv::Dict(v) => format!(
                 "{{{}}}",
@@ -289,7 +299,9 @@ pub fn loads(s: &[u8]) -> Result<Pv, PickleError> {
     let mut memo: std::collections::HashMap<u32, Pv> = std::collections::HashMap::new();
     let mut i = 0usize;
     loop {
-        let op = *take(s, &mut i, 1)?.first().ok_or_else(|| PickleError("eof".into()))?;
+        let op = *take(s, &mut i, 1)?
+            .first()
+            .ok_or_else(|| PickleError("eof".into()))?;
         match op {
             0x80 => {
                 take(s, &mut i, 1)?;
@@ -314,7 +326,9 @@ pub fn loads(s: &[u8]) -> Result<Pv, PickleError> {
             }
             b'J' => {
                 let b = take(s, &mut i, 4)?;
-                stack.push(Item::V(Pv::Int(i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64)));
+                stack.push(Item::V(Pv::Int(
+                    i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64,
+                )));
             }
             0x8a => {
                 let n = take(s, &mut i, 1)?[0] as usize;
@@ -328,7 +342,8 @@ pub fn loads(s: &[u8]) -> Result<Pv, PickleError> {
                 stack.push(Item::V(long_from_le(b)));
             }
             b'I' => {
-                let l = std::str::from_utf8(line(s, &mut i)?).map_err(|_| PickleError("INT".into()))?;
+                let l =
+                    std::str::from_utf8(line(s, &mut i)?).map_err(|_| PickleError("INT".into()))?;
                 let v = match l {
                     "00" => Pv::Bool(false),
                     "01" => Pv::Bool(true),
@@ -480,7 +495,10 @@ pub fn loads(s: &[u8]) -> Result<Pv, PickleError> {
                     let b = take(s, &mut i, 4)?;
                     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
                 };
-                let v = memo.get(&idx).cloned().ok_or_else(|| PickleError("memo miss".into()))?;
+                let v = memo
+                    .get(&idx)
+                    .cloned()
+                    .ok_or_else(|| PickleError("memo miss".into()))?;
                 stack.push(Item::V(v));
             }
             b'c' => {
@@ -508,9 +526,17 @@ pub fn loads(s: &[u8]) -> Result<Pv, PickleError> {
                     ("_codecs", "encode", [Pv::Str(s), _]) => {
                         Pv::Bytes(s.chars().map(|c| c as u32 as u8).collect())
                     }
-                    ("builtins" | "__builtin__", "set" | "frozenset", [Pv::List(l)]) => Pv::Set(l.clone()),
-                    ("builtins" | "__builtin__", "bytearray", [Pv::Bytes(b)]) => Pv::Bytes(b.clone()),
-                    _ => Pv::Instance { module: m, name: n, args },
+                    ("builtins" | "__builtin__", "set" | "frozenset", [Pv::List(l)]) => {
+                        Pv::Set(l.clone())
+                    }
+                    ("builtins" | "__builtin__", "bytearray", [Pv::Bytes(b)]) => {
+                        Pv::Bytes(b.clone())
+                    }
+                    _ => Pv::Instance {
+                        module: m,
+                        name: n,
+                        args,
+                    },
                 };
                 stack.push(Item::V(v));
             }
@@ -553,7 +579,10 @@ mod tests {
             1_764_806_400_123,
         );
         let v = loads(&job).unwrap();
-        assert_eq!(v.get("f").and_then(Pv::as_str), Some("telegram_import_channel"));
+        assert_eq!(
+            v.get("f").and_then(Pv::as_str),
+            Some("telegram_import_channel")
+        );
         assert_eq!(
             v.get("k"),
             Some(&Pv::Dict(vec![

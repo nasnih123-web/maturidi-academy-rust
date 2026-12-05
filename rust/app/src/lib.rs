@@ -58,10 +58,10 @@ pub mod http_layers;
 pub mod jobs;
 mod jwt;
 mod library_visibility;
-pub mod maintenance;
 mod localized;
 pub mod mail;
 pub mod mail_templates;
+pub mod maintenance;
 pub mod net;
 pub mod pickle;
 pub mod pyjson;
@@ -107,8 +107,8 @@ mod validate;
 mod video_links;
 mod voice_intents;
 mod voice_tts;
-mod workflow;
 pub mod worker;
+mod workflow;
 
 pub use db::{
     init_test_schema, parse_pool_max, Arg, Db, IntoArg, Tx, DEFAULT_POOL_MAX, TEST_SCHEMA,

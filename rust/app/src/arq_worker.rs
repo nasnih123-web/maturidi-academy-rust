@@ -148,7 +148,11 @@ fn get_next_dt(dt: NaiveDateTime, spec: &CronSpec) -> Option<NaiveDateTime> {
     }
     if let Some(minutes) = &spec.minute {
         if !minutes.contains(&dt.minute()) {
-            return Some(dt + chrono::Duration::minutes(1) - chrono::Duration::seconds(dt.second() as i64) - us(micro_adj));
+            return Some(
+                dt + chrono::Duration::minutes(1)
+                    - chrono::Duration::seconds(dt.second() as i64)
+                    - us(micro_adj),
+            );
         }
     }
     if dt.second() != CRON_SECOND {
@@ -176,7 +180,11 @@ pub fn to_unix_ms(dt: &NaiveDateTime) -> i64 {
     // round half to even like Python's round()
     let q = us / 1000;
     let r = us % 1000;
-    let q = if r > 500 || (r == 500 && q % 2 != 0) { q + 1 } else { q };
+    let q = if r > 500 || (r == 500 && q % 2 != 0) {
+        q + 1
+    } else {
+        q
+    };
     q as i64
 }
 
@@ -275,10 +283,17 @@ pub fn value_to_pv(v: &Value) -> Pv {
     match v {
         Value::Null => Pv::None,
         Value::Bool(b) => Pv::Bool(*b),
-        Value::Number(n) => n.as_i64().map(Pv::Int).unwrap_or_else(|| Pv::Float(n.as_f64().unwrap_or(0.0))),
+        Value::Number(n) => n
+            .as_i64()
+            .map(Pv::Int)
+            .unwrap_or_else(|| Pv::Float(n.as_f64().unwrap_or(0.0))),
         Value::String(s) => Pv::str(s.clone()),
         Value::Array(a) => Pv::List(a.iter().map(value_to_pv).collect()),
-        Value::Object(m) => Pv::Dict(m.iter().map(|(k, v)| (Pv::str(k.clone()), value_to_pv(v))).collect()),
+        Value::Object(m) => Pv::Dict(
+            m.iter()
+                .map(|(k, v)| (Pv::str(k.clone()), value_to_pv(v)))
+                .collect(),
+        ),
     }
 }
 
@@ -295,7 +310,9 @@ pub struct JobCtx {
 
 pub async fn run_cron_fn(ctx: &JobCtx, f: CronFn) -> Result<Value, String> {
     let out = match f {
-        CronFn::IslamicCalendarDaily => crate::crons::run_islamic_calendar_cycle(&ctx.db, &ctx.config, None).await,
+        CronFn::IslamicCalendarDaily => {
+            crate::crons::run_islamic_calendar_cycle(&ctx.db, &ctx.config, None).await
+        }
         CronFn::TaskDueSoon => crate::crons::run_task_due_soon(&ctx.db, &ctx.config).await,
         CronFn::BuildStatusSync => {
             crate::crons::sync_build_requests(&ctx.db, &ctx.http, &ctx.github_api_base).await
@@ -326,8 +343,16 @@ pub struct QueueWorker {
 }
 
 impl QueueWorker {
-    pub fn new(spec: QueueSpec, conn: ConnectionManager, ctx: JobCtx, leader: Arc<AtomicBool>) -> Self {
-        let crons = cron_specs().into_iter().filter(|c| c.queue == spec.name).collect();
+    pub fn new(
+        spec: QueueSpec,
+        conn: ConnectionManager,
+        ctx: JobCtx,
+        leader: Arc<AtomicBool>,
+    ) -> Self {
+        let crons = cron_specs()
+            .into_iter()
+            .filter(|c| c.queue == spec.name)
+            .collect();
         Self::with_functions(spec, conn, ctx, leader, crons)
     }
 
@@ -339,17 +364,14 @@ impl QueueWorker {
         leader: Arc<AtomicBool>,
         crons: Vec<CronSpec>,
     ) -> Self {
-        let functions: HashMap<&'static str, CronSpec> = crons.into_iter().map(|c| (c.name, c)).collect();
+        let functions: HashMap<&'static str, CronSpec> =
+            crons.into_iter().map(|c| (c.name, c)).collect();
         let next_run = functions.keys().map(|k| (*k, None)).collect();
-        tracing::info!(
-            "Starting worker for {} functions: {}",
-            functions.len(),
-            {
-                let mut names: Vec<&str> = functions.keys().copied().collect();
-                names.sort();
-                names.join(", ")
-            }
-        );
+        tracing::info!("Starting worker for {} functions: {}", functions.len(), {
+            let mut names: Vec<&str> = functions.keys().copied().collect();
+            names.sort();
+            names.join(", ")
+        });
         Self {
             spec,
             conn,
@@ -442,7 +464,8 @@ impl QueueWorker {
     async fn heart_beat(&mut self) -> redis::RedisResult<()> {
         self.record_health().await?;
         // cron_window_size = max(poll_delay, 0.5) → cutoff = now + 1 s
-        self.run_cron(Utc::now().naive_utc(), Duration::from_millis(500), 2).await
+        self.run_cron(Utc::now().naive_utc(), Duration::from_millis(500), 2)
+            .await
     }
 
     async fn record_health(&mut self) -> redis::RedisResult<()> {
@@ -452,7 +475,10 @@ impl QueueWorker {
             }
         }
         self.last_health = Some(std::time::Instant::now());
-        let queued: i64 = redis::cmd("ZCARD").arg(self.spec.name).query_async(&mut self.conn).await?;
+        let queued: i64 = redis::cmd("ZCARD")
+            .arg(self.spec.name)
+            .query_async(&mut self.conn)
+            .await?;
         let info = format!(
             "{} j_complete={} j_failed={} j_retried={} j_ongoing={} queued={}",
             Utc::now().format("%b-%d %H:%M:%S"),
@@ -471,7 +497,12 @@ impl QueueWorker {
     }
 
     /// `run_cron(n, delay, num_windows)` — leader only.
-    pub async fn run_cron(&mut self, now: NaiveDateTime, delay: Duration, num_windows: u32) -> redis::RedisResult<()> {
+    pub async fn run_cron(
+        &mut self,
+        now: NaiveDateTime,
+        delay: Duration,
+        num_windows: u32,
+    ) -> redis::RedisResult<()> {
         if !self.leader.load(Ordering::Relaxed) {
             // A node that is not (or no longer) leader forgets its
             // schedule, so a new leadership starts from `now`.
@@ -493,8 +524,14 @@ impl QueueWorker {
             if next < cutoff {
                 let job_id = format!("{}:{}", spec.name, to_unix_ms(&next));
                 let wall = Utc::now().naive_utc();
-                let defer = if next > wall { Some(to_unix_ms(&next)) } else { None };
-                match enqueue_unique(&mut self.conn, self.spec.name, spec.name, &job_id, defer).await {
+                let defer = if next > wall {
+                    Some(to_unix_ms(&next))
+                } else {
+                    None
+                };
+                match enqueue_unique(&mut self.conn, self.spec.name, spec.name, &job_id, defer)
+                    .await
+                {
                     Ok(true) => tracing::info!(queue = self.spec.name, "cron enqueued {job_id}"),
                     Ok(false) => tracing::debug!("cron {job_id} already enqueued"),
                     Err(err) => tracing::warn!("cron enqueue {job_id} failed: {err}"),
@@ -554,7 +591,10 @@ impl JobRunner {
         ];
         match keep_in_progress_ms {
             Some(ms) => {
-                pipe.cmd("PEXPIRE").arg(format!("{IN_PROGRESS_KEY_PREFIX}{job_id}")).arg(ms).ignore();
+                pipe.cmd("PEXPIRE")
+                    .arg(format!("{IN_PROGRESS_KEY_PREFIX}{job_id}"))
+                    .arg(ms)
+                    .ignore();
             }
             None => delete.insert(0, format!("{IN_PROGRESS_KEY_PREFIX}{job_id}")),
         }
@@ -589,13 +629,41 @@ impl JobRunner {
         };
         let empty = Pv::Tuple(Vec::new());
         let empty_k = Pv::Dict(Vec::new());
-        let fail = |this: &Self, jt: i64, function: &str, args: &Pv, kwargs: &Pv, et: i64, exc: Pv, start: i64| {
+        let fail = |this: &Self,
+                    jt: i64,
+                    function: &str,
+                    args: &Pv,
+                    kwargs: &Pv,
+                    et: i64,
+                    exc: Pv,
+                    start: i64| {
             this.counters.failed.fetch_add(1, Ordering::Relaxed);
-            serialize_result(function, args, kwargs, jt, et, false, exc, start, timestamp_ms(), this.spec.name, job_id)
+            serialize_result(
+                function,
+                args,
+                kwargs,
+                jt,
+                et,
+                false,
+                exc,
+                start,
+                timestamp_ms(),
+                this.spec.name,
+                job_id,
+            )
         };
         let Some(raw) = raw else {
             tracing::warn!("job {job_id} expired");
-            let data = fail(&self, job_try, "<unknown>", &empty, &empty_k, 0, arq_exc("JobExecutionFailed", "job expired"), start_ms);
+            let data = fail(
+                &self,
+                job_try,
+                "<unknown>",
+                &empty,
+                &empty_k,
+                0,
+                arq_exc("JobExecutionFailed", "job expired"),
+                start_ms,
+            );
             return self.finish_failed_job(job_id, data).await;
         };
         let parsed = pickle::loads(&raw).ok().and_then(|d| {
@@ -629,7 +697,10 @@ impl JobRunner {
                 &args,
                 &kwargs,
                 enqueue_ms,
-                arq_exc("JobExecutionFailed", &format!("function '{function}' not found")),
+                arq_exc(
+                    "JobExecutionFailed",
+                    &format!("function '{function}' not found"),
+                ),
                 start_ms,
             );
             return self.finish_failed_job(job_id, data).await;
@@ -661,15 +732,25 @@ impl JobRunner {
                 &args,
                 &kwargs,
                 enqueue_ms,
-                arq_exc("JobExecutionFailed", &format!("max {max_tries} retries exceeded")),
+                arq_exc(
+                    "JobExecutionFailed",
+                    &format!("max {max_tries} retries exceeded"),
+                ),
                 start_ms,
             );
             return self.finish_failed_job(job_id, data).await;
         }
         start_ms = timestamp_ms();
-        let mut extra = if job_try > 1 { format!(" try={job_try}") } else { String::new() };
+        let mut extra = if job_try > 1 {
+            format!(" try={job_try}")
+        } else {
+            String::new()
+        };
         if start_ms - score > 1200 {
-            extra.push_str(&format!(" delayed={:.2}s", (start_ms - score) as f64 / 1000.0));
+            extra.push_str(&format!(
+                " delayed={:.2}s",
+                (start_ms - score) as f64 / 1000.0
+            ));
         }
         tracing::info!(
             "{:6.2}s → {reference}(){extra}",
@@ -705,7 +786,12 @@ impl JobRunner {
 /// Hold `pg_try_advisory_lock(LEADER_LOCK_KEY)` on a dedicated session
 /// and keep `leader` in sync (re-checked every 5 s). SQLite: always
 /// leader.
-pub async fn run_leader_election(db: Db, database_url: Option<String>, leader: Arc<AtomicBool>, mut stop: tokio::sync::watch::Receiver<bool>) {
+pub async fn run_leader_election(
+    db: Db,
+    database_url: Option<String>,
+    leader: Arc<AtomicBool>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
     use sqlx::Connection;
     if matches!(db, Db::Sqlite(_)) {
         leader.store(true, Ordering::Relaxed);
@@ -718,7 +804,10 @@ pub async fn run_leader_election(db: Db, database_url: Option<String>, leader: A
     while !*stop.borrow() {
         match session.as_mut() {
             Some(conn) => {
-                let alive = sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&mut *conn).await.is_ok();
+                let alive = sqlx::query_scalar::<_, i32>("SELECT 1")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .is_ok();
                 if !alive {
                     tracing::warn!("cron leader: lock session lost — stepping down");
                     leader.store(false, Ordering::Relaxed);
@@ -768,12 +857,33 @@ mod tests {
         let cal = &specs[0];
         let due = &specs[1];
         let builds = &specs[2];
-        assert_eq!(next_cron(dt("2026-12-04 13:37:12.5"), cal), dt("2026-12-05 00:05:00.123456"));
-        assert_eq!(next_cron(dt("2026-12-05 00:05:00.123456"), cal), dt("2026-12-06 00:05:00.123456"));
-        assert_eq!(next_cron(dt("2026-12-04 13:37:12.5"), due), dt("2026-12-04 18:00:00.123456"));
-        assert_eq!(next_cron(dt("2026-12-04 23:59:59.9"), due), dt("2026-12-05 00:00:00.123456"));
-        assert_eq!(next_cron(dt("2026-12-04 13:37:12.5"), builds), dt("2026-12-04 13:38:00.123456"));
-        assert_eq!(next_cron(dt("2026-12-04 13:38:00.123456"), builds), dt("2026-12-04 13:40:00.123456"));
-        assert_eq!(to_unix_ms(&dt("2026-12-05 00:05:00.123456")), 1_796_429_100_123);
+        assert_eq!(
+            next_cron(dt("2026-12-04 13:37:12.5"), cal),
+            dt("2026-12-05 00:05:00.123456")
+        );
+        assert_eq!(
+            next_cron(dt("2026-12-05 00:05:00.123456"), cal),
+            dt("2026-12-06 00:05:00.123456")
+        );
+        assert_eq!(
+            next_cron(dt("2026-12-04 13:37:12.5"), due),
+            dt("2026-12-04 18:00:00.123456")
+        );
+        assert_eq!(
+            next_cron(dt("2026-12-04 23:59:59.9"), due),
+            dt("2026-12-05 00:00:00.123456")
+        );
+        assert_eq!(
+            next_cron(dt("2026-12-04 13:37:12.5"), builds),
+            dt("2026-12-04 13:38:00.123456")
+        );
+        assert_eq!(
+            next_cron(dt("2026-12-04 13:38:00.123456"), builds),
+            dt("2026-12-04 13:40:00.123456")
+        );
+        assert_eq!(
+            to_unix_ms(&dt("2026-12-05 00:05:00.123456")),
+            1_796_429_100_123
+        );
     }
 }

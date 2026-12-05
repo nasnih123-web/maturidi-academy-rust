@@ -49,10 +49,13 @@ pub async fn redis_manager(url: &str, timeout: Duration) -> Result<ConnectionMan
         .set_number_of_retries(1)
         .set_connection_timeout(timeout)
         .set_response_timeout(timeout);
-    let mut conn = tokio::time::timeout(timeout * 2, ConnectionManager::new_with_config(client, config))
-        .await
-        .map_err(|_| "redis connect timed out".to_string())?
-        .map_err(|e| format!("redis connect: {e}"))?;
+    let mut conn = tokio::time::timeout(
+        timeout * 2,
+        ConnectionManager::new_with_config(client, config),
+    )
+    .await
+    .map_err(|_| "redis connect timed out".to_string())?
+    .map_err(|e| format!("redis connect: {e}"))?;
     let pong: String = tokio::time::timeout(timeout, redis::cmd("PING").query_async(&mut conn))
         .await
         .map_err(|_| "redis PING timed out".to_string())?
@@ -128,7 +131,10 @@ impl Bus {
 pub async fn create_event_bus(app_env: &str, redis_url: &str) -> Result<Bus, String> {
     match redis_manager(redis_url, Duration::from_secs(2)).await {
         Ok(conn) => {
-            tracing::info!("event bus: redis ({})", crate::ratelimit::redact_url(redis_url));
+            tracing::info!(
+                "event bus: redis ({})",
+                crate::ratelimit::redact_url(redis_url)
+            );
             Ok(Bus::Redis(conn))
         }
         Err(err) if app_env != "dev" => {
@@ -214,8 +220,14 @@ pub fn serialize_event(event: &EventRow) -> Result<String, pyjson::ParseError> {
         ("aggregate_id".into(), PyJson::str(&event.aggregate_id)),
         ("payload".into(), payload),
         ("schema_version".into(), PyJson::int(event.schema_version)),
-        ("source_client".into(), PyJson::opt_str(event.source_client.as_deref())),
-        ("created_at".into(), PyJson::str(py_isoformat(&event.created_at))),
+        (
+            "source_client".into(),
+            PyJson::opt_str(event.source_client.as_deref()),
+        ),
+        (
+            "created_at".into(),
+            PyJson::str(py_isoformat(&event.created_at)),
+        ),
     ]);
     Ok(pyjson::dumps(&message))
 }
@@ -370,7 +382,10 @@ async fn claim_batch_portable(
         )
         .await
     {
-        Ok(rows) => rows.iter().filter_map(|r| EventRow::from_row(r).ok()).collect(),
+        Ok(rows) => rows
+            .iter()
+            .filter_map(|r| EventRow::from_row(r).ok())
+            .collect(),
         Err(err) => {
             tracing::warn!("dispatcher claimed-row read failed: {err:?}");
             Vec::new()
@@ -380,7 +395,11 @@ async fn claim_batch_portable(
 
 /// `dispatch_once(session_factory, bus, worker_id)` — the number of
 /// events published in this cycle.
-pub async fn dispatch_once(db: &Db, bus: &Bus, worker_id: &str) -> Result<usize, crate::errors::ApiError> {
+pub async fn dispatch_once(
+    db: &Db,
+    bus: &Bus,
+    worker_id: &str,
+) -> Result<usize, crate::errors::ApiError> {
     let now = Utc::now();
     let events = claim_batch(db, worker_id, now).await;
     let mut processed = 0;
@@ -405,7 +424,12 @@ pub async fn dispatch_once(db: &Db, bus: &Bus, worker_id: &str) -> Result<usize,
                 db.execute(
                     "UPDATE domain_events SET retry_count = ?, last_attempt_at = ?, \
                      claimed_by = NULL, claimed_at = NULL, failed_at = ? WHERE event_id = ?",
-                    &[retry_count.into_arg(), now.into_arg(), now.into_arg(), event.event_id.into_arg()],
+                    &[
+                        retry_count.into_arg(),
+                        now.into_arg(),
+                        now.into_arg(),
+                        event.event_id.into_arg(),
+                    ],
                 )
                 .await?;
                 tracing::error!(
@@ -418,7 +442,11 @@ pub async fn dispatch_once(db: &Db, bus: &Bus, worker_id: &str) -> Result<usize,
                 db.execute(
                     "UPDATE domain_events SET retry_count = ?, last_attempt_at = ?, \
                      claimed_by = NULL, claimed_at = NULL WHERE event_id = ?",
-                    &[retry_count.into_arg(), now.into_arg(), event.event_id.into_arg()],
+                    &[
+                        retry_count.into_arg(),
+                        now.into_arg(),
+                        event.event_id.into_arg(),
+                    ],
                 )
                 .await?;
                 tracing::warn!(
@@ -492,7 +520,10 @@ mod tests {
     fn publish_payload_is_python_json() {
         let created = Utc.with_ymd_and_hms(2026, 12, 4, 9, 30, 0).unwrap()
             + chrono::Duration::microseconds(1234);
-        let e = ev(r#"{"title": "سلام", "n": 1.0, "big": 1e20, "ok": true}"#, created);
+        let e = ev(
+            r#"{"title": "سلام", "n": 1.0, "big": 1e20, "ok": true}"#,
+            created,
+        );
         assert_eq!(
             serialize_event(&e).unwrap(),
             "{\"event_id\": \"0b9f8c7e-1d2a-4c3b-9e8f-7a6b5c4d3e2f\", \"event_type\": \"task.due_soon\", \

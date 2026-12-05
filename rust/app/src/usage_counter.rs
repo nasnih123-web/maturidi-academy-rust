@@ -85,24 +85,50 @@ async fn try_redis(url: &str) -> Option<ConnectionManager> {
     crate::dispatcher::redis_manager(url, OP_TIMEOUT).await.ok()
 }
 
-async fn redis_hit(conn: &mut ConnectionManager, key_hash: &str, period: &str, seed: i64) -> redis::RedisResult<i64> {
+async fn redis_hit(
+    conn: &mut ConnectionManager,
+    key_hash: &str,
+    period: &str,
+    seed: i64,
+) -> redis::RedisResult<i64> {
     let ck = count_key(key_hash, period);
     let fut = async {
-        redis::cmd("SET").arg(&ck).arg(seed).arg("NX").query_async::<()>(conn).await?;
+        redis::cmd("SET")
+            .arg(&ck)
+            .arg(seed)
+            .arg("NX")
+            .query_async::<()>(conn)
+            .await?;
         let total: i64 = redis::cmd("INCR").arg(&ck).query_async(conn).await?;
-        redis::cmd("HINCRBY").arg(PENDING_KEY).arg(key_hash).arg(1).query_async::<()>(conn).await?;
+        redis::cmd("HINCRBY")
+            .arg(PENDING_KEY)
+            .arg(key_hash)
+            .arg(1)
+            .query_async::<()>(conn)
+            .await?;
         let stamp = format!("{period}|{}", crate::pyjson::float_repr(now_ts()));
-        redis::cmd("HSET").arg(LAST_USED_KEY).arg(key_hash).arg(stamp).query_async::<()>(conn).await?;
+        redis::cmd("HSET")
+            .arg(LAST_USED_KEY)
+            .arg(key_hash)
+            .arg(stamp)
+            .query_async::<()>(conn)
+            .await?;
         Ok(total)
     };
     match tokio::time::timeout(OP_TIMEOUT * 2, fut).await {
         Ok(r) => r,
-        Err(_) => Err(redis::RedisError::from((redis::ErrorKind::IoError, "widget usage hit timed out"))),
+        Err(_) => Err(redis::RedisError::from((
+            redis::ErrorKind::IoError,
+            "widget usage hit timed out",
+        ))),
     }
 }
 
 fn inprocess_hit(c: &mut InProcess, key_hash: &str, period: &str, seed: i64) -> i64 {
-    let total = c.totals.entry((key_hash.to_string(), period.to_string())).or_insert(seed);
+    let total = c
+        .totals
+        .entry((key_hash.to_string(), period.to_string()))
+        .or_insert(seed);
     *total += 1;
     let total = *total;
     let (p_period, p_delta, _) = c
@@ -110,7 +136,8 @@ fn inprocess_hit(c: &mut InProcess, key_hash: &str, period: &str, seed: i64) -> 
         .get(key_hash)
         .cloned()
         .unwrap_or_else(|| (period.to_string(), 0, 0.0));
-    c.pending.insert(key_hash.to_string(), (p_period, p_delta + 1, now_ts()));
+    c.pending
+        .insert(key_hash.to_string(), (p_period, p_delta + 1, now_ts()));
     total
 }
 
@@ -198,7 +225,10 @@ impl UsageCounter {
         if let Some(mut conn) = self.redis_conn().await {
             let ck = count_key(key_hash, period);
             let fut = async {
-                redis::cmd("DECR").arg(&ck).query_async::<()>(&mut conn).await?;
+                redis::cmd("DECR")
+                    .arg(&ck)
+                    .query_async::<()>(&mut conn)
+                    .await?;
                 redis::cmd("HINCRBY")
                     .arg(PENDING_KEY)
                     .arg(key_hash)
@@ -215,7 +245,10 @@ impl UsageCounter {
         }
         let mut inner = self.inner.lock().await;
         if let Backend::InProcess(c) = &mut inner.backend {
-            if let Some(t) = c.totals.get_mut(&(key_hash.to_string(), period.to_string())) {
+            if let Some(t) = c
+                .totals
+                .get_mut(&(key_hash.to_string(), period.to_string()))
+            {
                 *t -= 1;
             }
             if let Some(p) = c.pending.get_mut(key_hash) {
@@ -273,14 +306,18 @@ impl UsageCounter {
             let mut inner = self.inner.lock().await;
             self.ensure(&mut inner).await;
             let cooled = matches!(inner.backend, Backend::InProcess(_))
-                && inner.failed_since.is_some_and(|t| t.elapsed() >= RETRY_COOLDOWN);
+                && inner
+                    .failed_since
+                    .is_some_and(|t| t.elapsed() >= RETRY_COOLDOWN);
             if cooled {
                 match try_redis(&self.redis_url).await {
                     Some(conn) => {
                         // First flush the in-process deltas, then switch:
                         // the next hit seeds from a DB that includes them.
                         let pending = match &mut inner.backend {
-                            Backend::InProcess(c) => c.pending.drain().filter(|(_, v)| v.1 != 0).collect(),
+                            Backend::InProcess(c) => {
+                                c.pending.drain().filter(|(_, v)| v.1 != 0).collect()
+                            }
                             _ => Pending::new(),
                         };
                         Some((pending, conn))
@@ -322,11 +359,12 @@ pub async fn apply_pending(db: &Db, pending: &Pending) -> Result<usize, ApiError
         };
         let row_period: Option<String> = row.try_get("quota_period")?;
         let used: Option<i64> = row.try_get("used_this_month")?;
-        let (new_period, new_used) = if !period.is_empty() && row_period.as_deref() != Some(period.as_str()) {
-            (period.clone(), *delta)
-        } else {
-            (row_period.unwrap_or_default(), used.unwrap_or(0) + delta)
-        };
+        let (new_period, new_used) =
+            if !period.is_empty() && row_period.as_deref() != Some(period.as_str()) {
+                (period.clone(), *delta)
+            } else {
+                (row_period.unwrap_or_default(), used.unwrap_or(0) + delta)
+            };
         let last_used: Option<DateTime<Utc>> = if *last_ts != 0.0 {
             let micros = (*last_ts * 1_000_000.0).round() as i64;
             DateTime::from_timestamp_micros(micros)
@@ -356,7 +394,11 @@ pub async fn apply_pending(db: &Db, pending: &Pending) -> Result<usize, ApiError
 
 /// `run_usage_flush_loop()` — every 60 s, from the API process (it owns
 /// the in-process fallback buffer).
-pub async fn run_usage_flush_loop(counter: std::sync::Arc<UsageCounter>, db: Db, interval: Duration) {
+pub async fn run_usage_flush_loop(
+    counter: std::sync::Arc<UsageCounter>,
+    db: Db,
+    interval: Duration,
+) {
     loop {
         tokio::time::sleep(interval).await;
         match counter.flush(&db).await {

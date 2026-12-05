@@ -54,7 +54,11 @@ fn default_distribution() -> Value {
 }
 
 /// `_in_window(starts_at, ends_at, now)` — `None` is open.
-fn in_window(starts_at: Option<DateTime<Utc>>, ends_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+fn in_window(
+    starts_at: Option<DateTime<Utc>>,
+    ends_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
     !(starts_at.is_some_and(|s| s > now) || ends_at.is_some_and(|e| e < now))
 }
 
@@ -81,7 +85,11 @@ pub async fn run_islamic_calendar_cycle(
              CASE WHEN distribution IS NULL THEN 1 ELSE 0 END AS dist_null \
              FROM islamic_events WHERE hijri_month = ? AND hijri_day = ? AND auto_publish = ? \
              AND workflow_status IN ('draft', 'in_review', 'approved')",
-            &[(month as i64).into_arg(), (day as i64).into_arg(), true.into_arg()],
+            &[
+                (month as i64).into_arg(),
+                (day as i64).into_arg(),
+                true.into_arg(),
+            ],
         )
         .await?;
     for row in candidates {
@@ -111,7 +119,11 @@ pub async fn run_islamic_calendar_cycle(
             db.execute(
                 "UPDATE islamic_events SET workflow_status = 'published', version = ?, \
                  updated_at = ? WHERE id = ?",
-                &[(version.unwrap_or(0) + 1).into_arg(), now.into_arg(), id.into_arg()],
+                &[
+                    (version.unwrap_or(0) + 1).into_arg(),
+                    now.into_arg(),
+                    id.into_arg(),
+                ],
             )
             .await?;
         }
@@ -188,7 +200,8 @@ pub async fn run_islamic_calendar_cycle(
         }
         None if active_event_id.as_deref().is_some_and(|s| !s.is_empty()) => {
             let active_id = active_event_id.clone().unwrap_or_default();
-            let default_theme = crate::settings::get_setting(db, config, CALENDAR_DEFAULT_THEME_KEY).await?;
+            let default_theme =
+                crate::settings::get_setting(db, config, CALENDAR_DEFAULT_THEME_KEY).await?;
             let theme_value = default_theme.clone().filter(|s| !s.is_empty());
             let stored = pyjson::dumps(&PyJson::Dict(vec![
                 ("event_id".into(), PyJson::Null),
@@ -212,7 +225,9 @@ pub async fn run_islamic_calendar_cycle(
                 "activated_at": Value::Null,
             })
         }
-        _ => json!({ "action": "unchanged", "event_id": active.get("event_id").cloned().unwrap_or(Value::Null) }),
+        _ => {
+            json!({ "action": "unchanged", "event_id": active.get("event_id").cloned().unwrap_or(Value::Null) })
+        }
     };
     // bump_settings_version([...]) is process-local in Python: in the
     // worker process it reached nobody, so there is nothing to bump here.
@@ -241,17 +256,21 @@ pub fn map_run_status(run: &Value) -> Option<&'static str> {
     match run.get("status").and_then(Value::as_str) {
         Some("queued") => Some("queued"),
         Some("in_progress" | "waiting" | "pending" | "requested") => Some("running"),
-        Some("completed") => Some(if run.get("conclusion").and_then(Value::as_str) == Some("success") {
-            "completed"
-        } else {
-            "failed"
-        }),
+        Some("completed") => Some(
+            if run.get("conclusion").and_then(Value::as_str) == Some("success") {
+                "completed"
+            } else {
+                "failed"
+            },
+        ),
         _ => None,
     }
 }
 
 fn parse_github_ts(v: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(v).ok().map(|d| d.with_timezone(&Utc))
+    DateTime::parse_from_rfc3339(v)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
 }
 
 /// `str(run.get("id", ""))` — GitHub ids are JSON ints.
@@ -310,7 +329,11 @@ fn apply_run(req: &mut BuildReq, run: &Value) -> bool {
         req.provider_run_id = Some(run_id);
         changed = true;
     }
-    if let Some(url) = run.get("html_url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(url) = run
+        .get("html_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         if req.provider_run_url.as_deref() != Some(url) {
             req.provider_run_url = Some(url.to_string());
             changed = true;
@@ -329,7 +352,13 @@ fn apply_run(req: &mut BuildReq, run: &Value) -> bool {
     changed
 }
 
-async fn gh_get(client: &reqwest::Client, base: &str, token: &str, path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
+async fn gh_get(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<Value, String> {
     let resp = client
         .get(format!("{}{}", base.trim_end_matches('/'), path))
         .query(query)
@@ -359,9 +388,19 @@ fn workflow_for(platform: &str) -> Option<&'static str> {
 
 /// `sync_build_requests(db, limit=50)` against `base` (the GitHub API
 /// root; tests point it at a mock).
-pub async fn sync_build_requests(db: &Db, client: &reqwest::Client, base: &str) -> Result<Value, ApiError> {
-    let token = std::env::var("GITHUB_DISPATCH_TOKEN").unwrap_or_default().trim().to_string();
-    let repo = std::env::var("GITHUB_REPO").unwrap_or_default().trim().to_string();
+pub async fn sync_build_requests(
+    db: &Db,
+    client: &reqwest::Client,
+    base: &str,
+) -> Result<Value, ApiError> {
+    let token = std::env::var("GITHUB_DISPATCH_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let repo = std::env::var("GITHUB_REPO")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     if token.is_empty() || repo.is_empty() {
         return Ok(json!({ "provider_configured": false, "checked": 0, "updated": 0 }));
     }
@@ -398,10 +437,20 @@ pub async fn sync_build_requests(db: &Db, client: &reqwest::Client, base: &str) 
         let before = req.clone();
         let changed = match req.provider_run_id.clone() {
             Some(run_id) if !run_id.is_empty() => {
-                match gh_get(client, base, &token, &format!("/repos/{repo}/actions/runs/{run_id}"), &[]).await {
+                match gh_get(
+                    client,
+                    base,
+                    &token,
+                    &format!("/repos/{repo}/actions/runs/{run_id}"),
+                    &[],
+                )
+                .await
+                {
                     Ok(run) => {
                         let mut changed = apply_run(&mut req, &run);
-                        if matches!(req.status.as_str(), "completed" | "failed") && req.artifact_name.is_none() {
+                        if matches!(req.status.as_str(), "completed" | "failed")
+                            && req.artifact_name.is_none()
+                        {
                             match gh_get(
                                 client,
                                 base,
@@ -422,7 +471,8 @@ pub async fn sync_build_requests(db: &Db, client: &reqwest::Client, base: &str) 
                                             Some(Value::Null) | None => String::new(),
                                             Some(v) => v.to_string(),
                                         };
-                                        req.artifact_name = if name.is_empty() { None } else { Some(name) };
+                                        req.artifact_name =
+                                            if name.is_empty() { None } else { Some(name) };
                                         changed = true;
                                     }
                                 }
@@ -474,7 +524,11 @@ pub async fn sync_build_requests(db: &Db, client: &reqwest::Client, base: &str) 
                                     .await?;
                                 let mut claimed: std::collections::HashSet<String> = claimed_rows
                                     .iter()
-                                    .filter_map(|r| r.try_get::<Option<String>, _>("provider_run_id").ok().flatten())
+                                    .filter_map(|r| {
+                                        r.try_get::<Option<String>, _>("provider_run_id")
+                                            .ok()
+                                            .flatten()
+                                    })
                                     .filter(|s| !s.is_empty())
                                     .collect();
                                 // Rows matched earlier in this same run are not
@@ -496,9 +550,9 @@ pub async fn sync_build_requests(db: &Db, client: &reqwest::Client, base: &str) 
                                 }
                             }
                             Err(err) => {
-                        tracing::debug!("build sync: GitHub call failed: {err}");
-                        false
-                    }
+                                tracing::debug!("build sync: GitHub call failed: {err}");
+                                false
+                            }
                         }
                     }
                 }
@@ -541,7 +595,10 @@ mod tests {
     #[test]
     fn map_and_pick_match_python() {
         assert_eq!(map_run_status(&json!({"status": "queued"})), Some("queued"));
-        assert_eq!(map_run_status(&json!({"status": "waiting"})), Some("running"));
+        assert_eq!(
+            map_run_status(&json!({"status": "waiting"})),
+            Some("running")
+        );
         assert_eq!(
             map_run_status(&json!({"status": "completed", "conclusion": "success"})),
             Some("completed")
@@ -558,16 +615,30 @@ mod tests {
             json!({"id": 3, "created_at": "2026-12-04T09:59:30Z"}),
         ];
         let mut claimed = std::collections::HashSet::new();
-        assert_eq!(pick_run_for_request(&runs, dispatched, &claimed).unwrap()["id"], 3);
+        assert_eq!(
+            pick_run_for_request(&runs, dispatched, &claimed).unwrap()["id"],
+            3
+        );
         claimed.insert("3".to_string());
-        assert_eq!(pick_run_for_request(&runs, dispatched, &claimed).unwrap()["id"], 2);
+        assert_eq!(
+            pick_run_for_request(&runs, dispatched, &claimed).unwrap()["id"],
+            2
+        );
     }
 
     #[test]
     fn window_is_open_on_none() {
         let now = Utc::now();
         assert!(in_window(None, None, now));
-        assert!(!in_window(Some(now + chrono::Duration::seconds(1)), None, now));
-        assert!(!in_window(None, Some(now - chrono::Duration::seconds(1)), now));
+        assert!(!in_window(
+            Some(now + chrono::Duration::seconds(1)),
+            None,
+            now
+        ));
+        assert!(!in_window(
+            None,
+            Some(now - chrono::Duration::seconds(1)),
+            now
+        ));
     }
 }
