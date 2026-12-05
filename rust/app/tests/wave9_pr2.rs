@@ -424,16 +424,17 @@ async fn wave9_pr2_rust_worker_consumes_telegram_queue() {
     .expect("worker");
     let mut conn = redis_conn(&url).await;
     let probe_url = url.clone();
+    let (probe_job, probe_bogus) = (job_id.clone(), bogus_id.clone());
     let shutdown = async move {
         let mut c = redis_conn(&probe_url).await;
         for _ in 0..200 {
             let a: bool = redis::cmd("EXISTS")
-                .arg(format!("arq:result:{job_id}"))
+                .arg(format!("arq:result:{probe_job}"))
                 .query_async(&mut c)
                 .await
                 .unwrap_or(false);
             let b: bool = redis::cmd("EXISTS")
-                .arg(format!("arq:result:{bogus_id}"))
+                .arg(format!("arq:result:{probe_bogus}"))
                 .query_async(&mut c)
                 .await
                 .unwrap_or(false);

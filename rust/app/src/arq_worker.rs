@@ -384,7 +384,7 @@ pub mod pickle {
                     let items = pop_mark(&mut stack)?;
                     stack.push(Item::Val(Value::Array(items)));
                 }
-                0x85 | 0x86 | 0x87 => {
+                0x85..=0x87 => {
                     let n = (op - 0x84) as usize;
                     let mut items = Vec::with_capacity(n);
                     for _ in 0..n {

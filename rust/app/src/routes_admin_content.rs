@@ -2117,6 +2117,7 @@ pub async fn get_item_detail(
 
 /// One bulk `transition` item. Returns the entry's extra fields
 /// (`from`/`to`, or `skipped` + `reason`).
+#[allow(clippy::too_many_arguments)]
 async fn bulk_transition_item(
     state: &AppState,
     db: &Db,

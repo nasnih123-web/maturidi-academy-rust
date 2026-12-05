@@ -193,6 +193,7 @@ pub fn html_escape_noquote(s: &str) -> String {
 /// `{{`/`}}` escapes, `{name}` replaced from `vars`; any other field
 /// (unknown name, format spec, positional, unbalanced brace) is an
 /// error, like `KeyError`/`IndexError`/`ValueError`.
+#[allow(clippy::result_unit_err)]
 pub fn py_format(tpl: &str, vars: &[(&str, &str)]) -> Result<String, ()> {
     let mut out = String::new();
     let mut chars = tpl.chars().peekable();

@@ -332,6 +332,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100.0"
+      - name: PDF fonts (ADR-191)
+        # pg_smoke completes a course, which renders the certificate
+        # PDF on issue; like the Python service it fails without the
+        # Arabic/Latin system fonts.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-core fonts-dejavu-core
       - name: Release migration (scripts/release-migrate.sh)
         env:
           CUTOVER_ACK_NEW_PROJECT: "yes"
