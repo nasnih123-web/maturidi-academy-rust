@@ -24,7 +24,7 @@ export WAVE2_PG_URL
 export PG_SMOKE_SCHEMA=migrated
 
 # Same binaries, same order as the `rust` job's sequential PG step.
-BINARIES="${PG_SMOKE_BINARIES:-wave2 wave3 wave4 wave5 wave6 wave7_admin wave7_admin_content wave7_finance wave7_places_widgets wave7_social wave7_sync_telegram wave8 wave8_lift wave8_projects wave9_pr1 wave9_pr2 wave9_pr3 wave9_port}"
+BINARIES="${PG_SMOKE_BINARIES:-wave2 wave3 wave4 wave5 wave6 wave7_admin wave7_admin_content wave7_finance wave7_places_widgets wave7_social wave7_sync_telegram wave8 wave8_lift wave8_projects wave9_pr1 wave9_pr2 wave9_pr3 wave9_port p2_runtime}"
 
 LOG_DIR="${PG_SMOKE_LOG_DIR:-$REPO_ROOT/target/pg-smoke-migrated}"
 mkdir -p "$LOG_DIR"

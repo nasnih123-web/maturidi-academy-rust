@@ -1000,8 +1000,10 @@ CREATE TABLE domain_events (
     aggregate_id TEXT NOT NULL, event_type TEXT NOT NULL, payload JSON NOT NULL,
     schema_version INTEGER NOT NULL, source_client TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL, processed_at TIMESTAMPTZ, retry_count INTEGER NOT NULL,
-    failed_at TIMESTAMPTZ
+    failed_at TIMESTAMPTZ, claimed_by VARCHAR(128), claimed_at TIMESTAMPTZ,
+    last_attempt_at TIMESTAMPTZ
 );
+CREATE INDEX ix_domain_events_claimed_at ON domain_events (claimed_at);
 CREATE TABLE notifications (
     id UUID PRIMARY KEY, user_id UUID NOT NULL, notif_type TEXT NOT NULL,
     title JSON NOT NULL, body TEXT, data JSON, read_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL

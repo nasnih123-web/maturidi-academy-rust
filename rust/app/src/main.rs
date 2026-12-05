@@ -43,6 +43,17 @@ async fn main() {
     for warning in maturidi_api_rs::boot_checks::production_warnings(&config) {
         tracing::warn!("{warning}");
     }
+    // `maturidi-api-rs worker` — the background runtime (ADR-190):
+    // dispatcher, arq notifications/analytics consumer + crons,
+    // maintenance loops. No HTTP listener.
+    match std::env::args().nth(1).as_deref() {
+        None | Some("serve") => {}
+        Some("worker") => std::process::exit(maturidi_api_rs::worker::run(config).await),
+        Some(other) => {
+            eprintln!("unknown subcommand {other:?} (usage: maturidi-api-rs [serve|worker])");
+            std::process::exit(2);
+        }
+    }
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
@@ -56,6 +67,15 @@ async fn main() {
         config.app_env
     );
     let state = AppState::new(config).await;
+    // C-06/F2: periodic flush of the widget usage counters (the API owns
+    // the in-process fallback buffer, so the flush runs here — ADR-190).
+    if let Some(db) = state.db.clone() {
+        tokio::spawn(maturidi_api_rs::usage_counter::run_usage_flush_loop(
+            state.usage_counter(),
+            db,
+            maturidi_api_rs::usage_counter::FLUSH_INTERVAL,
+        ));
+    }
     let service = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
     if let Err(err) = axum::serve(listener, service).await {
         eprintln!("server error: {err}");

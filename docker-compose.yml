@@ -1,6 +1,8 @@
 # docker-compose.yml — full local / CI stack: Rust API in front, the
 # original Python API as an internal sidecar, the original ARQ workers
-# behind the Rust job bridge (ADR-188/189).
+# for ai/media/telegram behind the Rust job bridge (ADR-188/189), and
+# the Rust background worker for dispatch + notifications/analytics
+# (ADR-190).
 #
 #   git clone https://github.com/nasnih123-web/maturidi-academy original
 #   git -C original checkout "$(. scripts/locked-base.env; echo $LOCKED_COMMIT)"
@@ -101,9 +103,18 @@ services:
 
   # The Python API as the sidecar for the routes the Rust binary does not
   # own (sidecar-contract.md). uvicorn directly — never start.sh.
+  #
+  # P2 (ADR-190): the Rust worker is the sole domain-event dispatcher and
+  # owns the usage flush / ws_tickets cleanup / hifz retention loops, so
+  # the sidecar runs through scripts/sidecar-park.py, which parks those
+  # four lifespan coroutines (original repo untouched) and then starts
+  # the same uvicorn in-process. The Redis bus listener stays on.
   sidecar:
     <<: *python
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "30"]
+    command: ["python", "/park/sidecar_park.py", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "30"]
+    volumes:
+      - storage:/data/storage
+      - ./scripts/sidecar-park.py:/park/sidecar_park.py:ro
     expose:
       - "8000"
     healthcheck:
@@ -134,12 +145,32 @@ services:
   worker-telegram:
     <<: *python
     command: ["python", "-m", "app.worker", "telegram"]
-  worker-notifications:
-    <<: *python
-    command: ["python", "-m", "app.worker", "notifications"]
-  worker-analytics:
-    <<: *python
-    command: ["python", "-m", "app.worker", "analytics"]
+  # worker-notifications / worker-analytics are gone (ADR-190): their
+  # queues (three crons, no plain functions at LOCKED_COMMIT) are served
+  # by the Rust `worker` below.
+
+  # The Rust background runtime (ADR-190): the sole domain-event
+  # dispatcher, the arq-compatible consumer + cron scheduler for the
+  # `notifications` and `analytics` queues (cron leader = Postgres
+  # advisory lock), ws_tickets cleanup and hifz retention. Same image as
+  # `api`, no port.
+  worker:
+    <<: *shared-env
+    image: maturidi-api-rs:compose
+    pull_policy: never
+    restart: unless-stopped
+    command: ["./maturidi-api-rs", "worker"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      api: { condition: service_started }
+    environment:
+      DATABASE_URL: "postgres://maturidi:${POSTGRES_PASSWORD:-compose-dummy-pg-password}@postgres:5432/maturidi"
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_LOCAL_DIR: /data/storage
+      WORKER_QUEUES: notifications,analytics
+    volumes:
+      - storage:/data/storage
 
   # The Rust API — the only public service.
   api:
