@@ -7,7 +7,7 @@
 # parity check always see byte-identical files. The revision must match
 # LOCAL_MODEL_REVISION in rust/app/src/embeddings.rs.
 #
-# POSIX sh + curl + sha256sum only (runs in debian:bookworm-slim and on
+# POSIX sh + curl + sha256sum only (runs in debian:trixie-slim and on
 # the GitHub runner). Exits non-zero on any download or hash mismatch.
 set -eu
 

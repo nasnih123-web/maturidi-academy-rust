@@ -761,6 +761,27 @@ pub async fn local_model() -> Result<Arc<LocalModel>, EmbeddingError> {
         .cloned()
 }
 
+/// The process-wide ONNX Runtime environment. `ort` allows exactly
+/// one per process ("only one environment is allowed per process"), so
+/// it is created once and shared: a second `LocalModel::load` (a retry
+/// after a failed model load, or a test loading the model directly
+/// next to the provider) reuses it instead of failing.
+fn ort_environment() -> Result<ort::environment::Environment, String> {
+    static ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
+    let mut guard = ENV
+        .lock()
+        .map_err(|_| "ort environment lock poisoned".to_string())?;
+    if let Some(env) = guard.as_ref() {
+        return Ok(env.clone());
+    }
+    let env = ort::init()
+        .with_name("maturidi-embeddings")
+        .build()
+        .map_err(|e| e.to_string())?;
+    *guard = Some(env.clone());
+    Ok(env)
+}
+
 impl LocalModel {
     pub fn load(dir: &std::path::Path) -> Result<Self, EmbeddingError> {
         let model_path = dir.join("model.onnx");
@@ -796,10 +817,7 @@ impl LocalModel {
             pad_type_id: 0,
             pad_token: "<pad>".to_string(),
         }));
-        let env = ort::init()
-            .with_name("maturidi-embeddings")
-            .build()
-            .map_err(|e| fail("ort environment", e.to_string()))?;
+        let env = ort_environment().map_err(|e| fail("ort environment", e))?;
         let threads: usize = std::env::var("EMBEDDING_THREADS")
             .ok()
             .and_then(|v| v.trim().parse().ok())

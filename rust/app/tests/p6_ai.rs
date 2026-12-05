@@ -886,7 +886,10 @@ async fn ingestion_failure_marks_failed_and_cleans_up() {
     // endpoint) → the run fails and no chunk of it survives.
     env.setting("ai.embedding_provider", "\"external_api\"")
         .await;
-    let run_id = env.queue_run(json!({"text": "some text"})).await;
+    // (>= 20 words, so chunking yields a chunk and embed really runs)
+    let run_id = env
+        .queue_run(json!({"text": "some text to embed with a missing endpoint ".repeat(5)}))
+        .await;
     let err = jobs_ai::ingest_knowledge_run(&env.state, &run_id.to_string())
         .await
         .expect_err("must fail");
@@ -963,7 +966,9 @@ async fn worker_ai_consumes_an_enqueued_ingestion_redis() {
     config.redis_url = url;
     config.job_bridge = "arq".to_string();
     let env = Env::with(config).await;
-    let run_id = env.queue_run(json!({"text": "worker text body"})).await;
+    let run_id = env
+        .queue_run(json!({"text": "متن آزمایشی برای کارگر صف هوش مصنوعی. ".repeat(20)}))
+        .await;
     let job = jobs::enqueue(
         &env.state,
         "ai",

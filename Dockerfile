@@ -28,17 +28,21 @@
 #   are baked in at EMBEDDING_MODEL_DIR. ONNX Runtime is linked
 #   statically into the binary (ort `download-binaries`), which is C++:
 #   the build stage needs g++ (libstdc++ to link against), the runtime
-#   libstdc++6. The same image runs the `ai` queue consumer
-#   (`./maturidi-api-rs worker ai`, ADR-194).
+#   libstdc++6. The base is Debian trixie (glibc 2.41, GCC 14), not
+#   bookworm: the prebuilt ORT archive references glibc 2.38 symbols
+#   (`__isoc23_strtol`, …) and GCC 13 libstdc++ symbols
+#   (`basic_string::_M_replace_cold`) that bookworm's glibc 2.36 /
+#   GCC 12 do not have — the link fails there. The same image runs the
+#   `ai` queue consumer (`./maturidi-api-rs worker ai`, ADR-194).
 
-FROM debian:bookworm-slim AS model
+FROM debian:trixie-slim AS model
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 COPY scripts/fetch-embedding-model.sh /usr/local/bin/fetch-embedding-model.sh
 RUN sh /usr/local/bin/fetch-embedding-model.sh /opt/models/paraphrase-multilingual-MiniLM-L12-v2
 
-FROM rust:1.100-slim-bookworm AS build
+FROM rust:1.100-slim-trixie AS build
 # g++: the statically linked ONNX Runtime archive needs libstdc++ at
 # link time (rust-lld: unable to find library -lstdc++ without it).
 RUN apt-get update \
@@ -49,7 +53,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY rust ./rust
 RUN cargo build --release -p maturidi-api-rs --locked
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 # ca-certificates: outbound HTTPS (Resend, Kavenegar, S3/R2, AlQuran Cloud,
 # payment gateways, GitHub) — rustls bundles its own roots for most
 # clients, the system store covers anything that reads native roots.

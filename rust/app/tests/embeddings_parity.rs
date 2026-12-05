@@ -20,7 +20,7 @@
 //! The report (worst / mean / per-text minimum) is printed and, when
 //! `PARITY_REPORT` is set, written there as JSON for the CI summary.
 
-use maturidi_api_rs::embeddings::{self, LocalModel, Provider};
+use maturidi_api_rs::embeddings::{self, Provider};
 use serde_json::{json, Value};
 
 fn cosine(a: &[f64], b: &[f64]) -> f64 {
@@ -106,6 +106,11 @@ async fn local_model_matches_python_sentence_transformers() {
         eprintln!("PARITY_REF unset: skipping the embeddings parity check");
         return;
     };
+    // Surface the provider's own load/inference errors (tracing) in the log.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("info")
+        .with_test_writer()
+        .try_init();
     let min_cos: f64 = std::env::var("PARITY_MIN_COSINE")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -129,11 +134,13 @@ async fn local_model_matches_python_sentence_transformers() {
     let py_raw = as_vecs(&doc["raw"]);
     let py_stored = as_vecs(&doc["stored"]);
 
-    // raw 384-dim
-    let dir = embeddings::model_dir();
+    // raw 384-dim — the process-wide model the provider itself uses
+    // (`local_model()` loads it once; the ORT environment is global).
+    let model = embeddings::local_model()
+        .await
+        .unwrap_or_else(|e| panic!("load model from {:?}: {e:?}", embeddings::model_dir()));
     let texts_raw = texts.clone();
     let rust_raw: Vec<Vec<f64>> = tokio::task::spawn_blocking(move || {
-        let model = LocalModel::load(&dir).expect("load model from EMBEDDING_MODEL_DIR");
         model
             .encode(&texts_raw)
             .expect("encode")
