@@ -6,9 +6,10 @@
 # needs the binary plus a writable ./storage directory (local provider).
 #
 # Build context: the repository root (the Cargo workspace lives there).
-# NOT yet built anywhere — no Docker daemon is available in this
-# workspace, so the first Railway build is the first verification
-# (see scripts/cutover-README.md). Kept minimal on purpose: the
+# Built in CI since PR-2 (the `docker` job builds this image and
+# uploads an SBOM); the first Railway build is still unverified
+# (Wave 9 blocker #11) — no Docker daemon is available in this
+# workspace. Kept minimal on purpose: the
 # original's Python image needed ffmpeg/tesseract/poppler for the media
 # toolchain; the Rust binary owns no media toolchain (ADR-137) and
 # reports every tool unavailable, so none of those packages are
