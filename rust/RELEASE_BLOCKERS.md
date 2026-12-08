@@ -68,18 +68,6 @@ linked from `rust/MAP.md` and `README.md`.
   `rust/app-cases/wave9/storage-migration.md` (`mc mirror` +
   SHA-256 sampling) has run against the real file set.
 
-### 5. Railway Postgres `vector` / `pg_trgm` unverified — PR-4
-- **What:** the extensions are proven on the CI service image
-  (`pgvector/pgvector:pg16`) and on local Postgres, but not on
-  Railway's managed Postgres.
-- **Why it blocks:** embeddings search (`vector`) and trigram search
-  (`pg_trgm`) are load-bearing (fatwa retrieval, library search);
-  a managed Postgres without them fails the migration that creates
-  them.
-- **Unblocks when:** the staging Railway Postgres runs the Alembic
-  migration that creates both extensions (or they are verified
-  creatable there first).
-
 ### 6. Widget CORS wildcard must come from the deploy layer — PR-4
 - **What:** the widget `*` CORS wildcard is a deploy-layer concern
   (ADR-121); the Rust binary only enforces `CORS_ALLOW_ORIGINS` for
@@ -176,6 +164,17 @@ linked from `rust/MAP.md` and `README.md`.
   migration (blocker #4) remain.
 - **Workers machinery (ADR-125 → ADR-160):** ARQ-level proof done;
   only the real-worker runs (blocker #3) remain.
+
+## Closed by PR-4
+
+- **Railway Postgres `vector` / `pg_trgm` (blocker #5):** `CREATE
+  EXTENSION vector` and `CREATE EXTENSION pg_trgm` both succeeded
+  on the staging Railway Postgres 18.7 (project
+  `maturidi-academy-rust-staging` on account bhkgyhiky@gmail.com);
+  `pg_extension` lists `pg_trgm`, `plpgsql`, `vector`. The official
+  template image bundles pgvector, so no `pgvector/pgvector:pg16`
+  fallback is needed. Proof: `rust/app-cases/wave9/pr4-phase2-new-account.md`.
+  Closed 2026-11-24.
 
 ## Not blockers (recorded, no action)
 
