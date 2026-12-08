@@ -61,9 +61,10 @@ done
 # Identity is proven by TREE hash, not commit SHA: the locked-base merge
 # commit 5d1cb02 was created locally and never pushed to the original repo
 # (the original repo is never written to), so GitHub cannot check it out
-# by SHA. CI recreates the base by merging PR #193 + #194 onto main
-# (ADR-155); a merge of the same parents is content-identical, so its
-# tree hash must equal the locked base's tree hash.
+# by SHA. CI recreates the base by checking out the pinned base commit
+# 9154d17 and merging PR #193 + #194 onto it (ADR-155); a merge of the
+# same parents is content-identical, so its tree hash must equal the
+# locked base's tree hash.
 LOCKED_TREE="${LOCKED_TREE:-73422149c202d8b4e0a4a1c0bcc8dba3f79239f0}"
 tree="$(git -C "$ORIGINAL_DIR" rev-parse "HEAD^{tree}")"
 if [ "$tree" != "$LOCKED_TREE" ]; then

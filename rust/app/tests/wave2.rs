@@ -212,12 +212,8 @@ async fn make_admin(env: &Env, email: &str) -> (String, String) {
     ] {
         env.db
             .execute(
-                "INSERT INTO permissions (id, key, created_at) VALUES (?, ?, ?)",
-                &[
-                    as_uuid(&perm_id).into_arg(),
-                    key.into_arg(),
-                    now.clone().into_arg(),
-                ],
+                "INSERT INTO permissions (id, key) VALUES (?, ?)",
+                &[as_uuid(&perm_id).into_arg(), key.into_arg()],
             )
             .await
             .unwrap();

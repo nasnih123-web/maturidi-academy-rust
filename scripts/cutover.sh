@@ -73,7 +73,8 @@
 #     routes_widgets.rs (NISAB_PRICE_URL).
 #   - ADRs: rust/DECISIONS.md — ADR-004 (new Railway only), ADR-013
 #     (old proxy 502 — historical; the proxy is gone since ADR-133),
-#     ADR-015 (local storage only), ADR-019 (hash embeddings),
+#     ADR-015 (local storage only — superseded by ADR-162: S3 since PR-3),
+#     ADR-019 (hash embeddings),
 #     ADR-026/031/046/076 (superseded by ADR-134: sidecar contract),
 #     ADR-045 (subtitles sidecar), ADR-051 (scanner), ADR-053
 #     (library media sidecar), ADR-061 (certificate PDF sidecar),
@@ -309,11 +310,11 @@ else
         esac
     fi
     # --- values with defaults that must still be right ---
-    if [ "${STORAGE_PROVIDER:-local}" != "local" ]; then
-        hard "STORAGE_PROVIDER is '${STORAGE_PROVIDER}' — the Rust binary implements ONLY 'local' (ADR-015); anything else answers 503 storage_not_configured"
-    else
-        ok "STORAGE_PROVIDER=local (only provider the Rust binary implements, ADR-015)"
-    fi
+    case "${STORAGE_PROVIDER:-local}" in
+        local) ok "STORAGE_PROVIDER=local (files on disk — needs a Railway Volume, see README §3)" ;;
+        s3) ok "STORAGE_PROVIDER=s3 (ADR-162; bucket via S3_* — live round-trip is blocker #4)" ;;
+        *) hard "STORAGE_PROVIDER is '${STORAGE_PROVIDER}' — the Rust binary implements only 'local' and 's3' (ADR-162); anything else answers 503 storage_not_configured" ;;
+    esac
     info "STORAGE_LOCAL_DIR=${STORAGE_LOCAL_DIR:-./storage} — on Railway this path needs a persistent Volume attached, or uploaded files vanish on redeploy (see README §3)."
     if [ -n "${PORT:-}" ]; then ok "PORT is set (Railway injects it; default 8000)"; else info "PORT is unset — the binary defaults to 8000 (Railway normally injects PORT)"; fi
     # --- conditional requirements ---
@@ -345,16 +346,20 @@ else
     fi
     if [ -n "${TRUSTED_PROXIES:-}" ]; then info "TRUSTED_PROXIES is set — verify it lists only the Railway proxy"; fi
     # --- vars operators expect to matter but the Rust binary does NOT read ---
+    # (Mail/SMS/S3 vars are NOT in this list: Resend/SMTP/Kavenegar are
+    # read since PR-3 (ADR-158) and S3_* since PR-3 (ADR-162).)
     # (CORS_ALLOW_ORIGINS is NOT in this list: it IS read, for the /ws/events
     # Origin check — ADR-135/ADR-148. Only the widget wildcard is deploy-layer.)
-    for v in RESEND_API_KEY SMTP_HOST SMTP_PORT SMTP_USER SMTP_PASSWORD SMTP_FROM SMS_PROVIDER SMS_API_KEY SENTRY_DSN OTEL_EXPORTER_OTLP_ENDPOINT CLAMAV_HOST S3_ENDPOINT S3_ACCESS_KEY S3_SECRET_KEY S3_BUCKET S3_REGION; do
+    for v in SENTRY_DSN OTEL_EXPORTER_OTLP_ENDPOINT CLAMAV_HOST; do
         if [ -n "${!v:-}" ]; then
             warn "$v is set but the Rust binary does NOT read it (see README §5). Do not assume it takes effect."
         fi
     done
     if [ -n "${RESEND_API_KEY:-}" ] || [ -n "${SMTP_HOST:-}" ]; then
-        warn "Email delivery does NOT happen from the Rust binary (mail.rs is a stub, ADR-015): verification / reset emails are logged, not sent. This is a known cutover gap — see README §5. Registration flows that need email will not deliver mail until a mailer/sidecar exists."
-        DEGRADED_COUNT=$((DEGRADED_COUNT + 1)); DEGRADED_ITEMS+=("Email/SMS delivery is a stub in the Rust binary (ADR-015) — verification and password-reset emails are logged, not sent")
+        ok "Mail provider configured (Resend/SMTP, ADR-158) — verification / reset emails are really sent"
+    else
+        warn "No mail provider configured (neither RESEND_API_KEY nor SMTP_HOST): verification / reset emails fail honestly (ADR-158). Live delivery is blocker #1 — see README §5."
+        DEGRADED_COUNT=$((DEGRADED_COUNT + 1)); DEGRADED_ITEMS+=("No mail provider configured — verification and password-reset emails fail honestly (ADR-158)")
     fi
 fi
 
@@ -598,8 +603,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
     say "  [dry-run]   github-api:     https://api.github.com (any HTTP response)."
     say "  [dry-run]   telegram-api:   https://api.telegram.org (any HTTP response; informational —"
     say "  [dry-run]                   sends still degrade to failed without a bot token, ADR-115)."
-    say "  [dry-run]   resend-api:     https://api.resend.com (any HTTP response; informational —"
-    say "  [dry-run]                   the Rust mailer is a stub regardless, ADR-015)."
+    say "  [dry-run]   resend-api:     https://api.resend.com (any HTTP response; the Rust"
+    say "  [dry-run]                   mailer sends via Resend/SMTP when configured, ADR-158)."
     say "  [dry-run]   ARQ workers (critical/ai/media/telegram/notifications/analytics),"
     say "  [dry-run]   the subtitle worker, certificate renderer and media pipeline"
     say "  [dry-run]   have NO HTTP endpoint: they are checked via the DB queue counts"
@@ -659,9 +664,9 @@ else
         sidecar_row "telegram-api" "Telegram Bot API reachability ONLY (ADR-115)" "DOWN" "unreachable — Telegram sends/distribution cannot work at all"
     fi
     if http_probe "https://api.resend.com" "any"; then
-        sidecar_row "resend-api" "Email reachability ONLY (ADR-015)" "UP" "reachable (HTTP ${PROBE_CODE}) — informational: the Rust mailer is a STUB, so reachability changes nothing"
+        sidecar_row "resend-api" "Email reachability (Resend HTTPS API, ADR-158)" "UP" "reachable (HTTP ${PROBE_CODE}) — the Rust mailer sends via Resend when RESEND_API_KEY is set"
     else
-        sidecar_row "resend-api" "Email reachability ONLY (ADR-015)" "DOWN" "unreachable — and the Rust mailer is a stub regardless (ADR-015)"
+        sidecar_row "resend-api" "Email reachability (Resend HTTPS API, ADR-158)" "DOWN" "unreachable — Resend delivery fails honestly until reachable (SMTP fallback needs SMTP_HOST)"
     fi
     # --- Workers with no HTTP endpoint: report what the DB + dashboard say ---
     say ""

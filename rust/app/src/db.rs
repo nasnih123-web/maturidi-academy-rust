@@ -610,7 +610,7 @@ CREATE TABLE web_push_subscriptions (
     UNIQUE(user_id, endpoint)
 );
 CREATE TABLE roles (id UUID PRIMARY KEY, name TEXT NOT NULL UNIQUE, description TEXT, created_at TIMESTAMPTZ NOT NULL);
-CREATE TABLE permissions (id UUID PRIMARY KEY, key TEXT NOT NULL UNIQUE, description TEXT, created_at TIMESTAMPTZ NOT NULL);
+CREATE TABLE permissions (id UUID PRIMARY KEY, key TEXT NOT NULL UNIQUE, description TEXT);
 CREATE TABLE role_permissions (
     role_id UUID NOT NULL, permission_id UUID NOT NULL,
     PRIMARY KEY (role_id, permission_id)
@@ -733,12 +733,11 @@ CREATE TABLE moderation_banned_words (
 );
 CREATE TABLE notification_preferences (
     id UUID PRIMARY KEY, user_id UUID NOT NULL, channel TEXT NOT NULL,
-    notif_type TEXT NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at TIMESTAMPTZ NOT NULL
+    notif_type TEXT NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE
 );
 CREATE TABLE media_assets (
     id UUID PRIMARY KEY, owner_id UUID, kind TEXT NOT NULL, storage_key TEXT NOT NULL,
-    thumbnail_key TEXT, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+    thumbnail_key TEXT, mime_type TEXT NOT NULL, size_bytes BIGINT NOT NULL,
     duration_seconds INTEGER, checksum TEXT, visibility TEXT NOT NULL DEFAULT 'public',
     created_at TIMESTAMPTZ NOT NULL
 );
@@ -755,7 +754,7 @@ CREATE TABLE user_ayah_notes (
     version INTEGER NOT NULL DEFAULT 1, created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ
 );
 CREATE TABLE donations (
-    id UUID PRIMARY KEY, donor_id UUID, amount INTEGER NOT NULL, currency TEXT NOT NULL,
+    id UUID PRIMARY KEY, donor_id UUID, amount BIGINT NOT NULL, currency TEXT NOT NULL,
     gateway TEXT, gateway_reference TEXT, status TEXT NOT NULL, donor_name TEXT,
     campaign_id UUID, created_at TIMESTAMPTZ NOT NULL
 );
@@ -1109,7 +1108,7 @@ CREATE TABLE sync_changelog (
 CREATE TABLE sync_tombstones (
     id UUID PRIMARY KEY, user_id UUID NOT NULL, entity_type TEXT NOT NULL,
     entity_id TEXT NOT NULL, deleted_by UUID, deleted_at TIMESTAMPTZ NOT NULL,
-    version INTEGER NOT NULL DEFAULT 1
+    version BIGINT NOT NULL DEFAULT 1
 );
 CREATE TABLE device_cursors (
     id UUID PRIMARY KEY, user_id UUID NOT NULL, device_id TEXT NOT NULL,

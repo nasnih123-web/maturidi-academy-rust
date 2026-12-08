@@ -739,7 +739,7 @@ unblocks it / owner PR).
   schema. The temporary logging is
   reverted in the same change.
 
-### PR-4 Staging Deployment (not started)
+### PR-4 Staging Deployment (in progress)
 
 PR-4 works through **`rust/RELEASE_BLOCKERS.md`** with evidence:
 new Railway project, independent Postgres + Redis, migrations on
@@ -747,6 +747,40 @@ the test DB, sidecar + workers running, Rust deploy, cutover
 preflight, end-to-end tests, load test + FastAPI comparison,
 backup/restore + rollback test. Until the list is empty, no DNS,
 live domain, or real user traffic changes.
+
+- **Local full-stack battery (2026-11-24):** the free-plan service
+  cap blocks running all services on Railway, so the whole stack
+  was run on this VM instead (fresh local DB `maturidi_local`,
+  Redis, sidecar :8000, Rust API :8001, telegram / notifications /
+  analytics workers up; critical + ai crashed as expected, media
+  down on the faster-whisper gate) and the Phase 7/8/9 battery run
+  against it: 56 pass / 7 fail / 6 info (69 checks). Evidence:
+  `rust/app-cases/wave9/pr4-local-stack.md`; launchers
+  `~/workspace/pr4-local/run-stack.sh` / `stop-stack.sh`.
+- **Three real Rust bugs from that battery (ADRs 169–171):**
+  Fernet interop (Rust emitted unpadded tokens Python rejects,
+  and refused Python's padded ones); registration always 500
+  (phantom `created_at` in the `notification_preferences`
+  insert); TOTP users locked out (`totp_last_step` read as i64
+  vs INT4) — plus the int-type audit's further sites (share
+  counts, `donations.amount`). All fixed with regression tests
+  (`rust/app/tests/wave9_pr4.rs`, crypto unit tests); the
+  battery re-run is the proof. `cutover.sh` stale text fixed
+  too (ADR-172).
+- **Fourth bug, surfaced by the re-run (ADR-173):** `quran/surah`
+  503'd on Rust while the sidecar returned 200 — the VM's egress
+  proxy MITMs TLS with a custom CA the binary did not trust
+  (`reqwest` with `rustls-tls` = webpki roots only). Fix:
+  `rustls-tls-native-roots` (OS store in addition) + log the
+  fetch error instead of discarding it. Re-run numbers (battery
+  + full suite 373/373, Redis mirror 6/6, `alembic-check.sh`
+  PASS) are in `rust/app-cases/wave9/pr4-local-stack.md` §4.
+- **Fifth fix, surfaced by the PR-4a prep re-run (ADR-174):**
+  `cargo audit` went red on three new `serde_json` advisories
+  (RUSTSEC-2026-0649/0650/0659, disclosed 2026-12-06, after the
+  audit) — patch bump `1.0.154 -> 1.0.157` in `Cargo.lock` only;
+  audit clean again, full suite re-run from scratch on the
+  final tree.
 
 ## Units (status)
 

@@ -18,7 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sqlx = { version = "0.9", features = ["any", "postgres", "sqlite", "runtime-tokio", "tls-rustls-ring", "chrono", "uuid", "json"] }
 redis = { version = "0.32", features = ["tokio-comp"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream"] }
 bytes = "1"
 # Wave 9 PR-3 — real mail/SMS (ADR-158): lettre for SMTP, futures-util
 # for the sidecar forwarder's capped body read (routes_lift.rs).

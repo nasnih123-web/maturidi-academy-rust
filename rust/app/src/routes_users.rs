@@ -757,7 +757,7 @@ pub async fn export_data(
         let created_at: DateTime<Utc> = d.try_get("created_at")?;
         donations_json.push(json!({
             "id": did.to_string(),
-            "amount": d.try_get::<i32, _>("amount")? as f64,
+            "amount": d.try_get::<i64, _>("amount")? as f64,
             "currency": d.try_get::<String, _>("currency")?,
             "gateway": d.try_get::<Option<String>, _>("gateway")?,
             "gateway_reference": d.try_get::<Option<String>, _>("gateway_reference")?,

@@ -11,7 +11,10 @@
 //!   so the wire format matches Python `cryptography` byte for byte.
 
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{
+    engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -103,6 +106,11 @@ fn fernet_keys(key_material: &str) -> ([u8; 16], [u8; 16]) {
 
 /// Encrypt `plaintext` with Fernet (version-independent part of
 /// `encrypt_value`): returns the base64url token string.
+///
+/// The token is standard padded base64url (ADR-169): Python's
+/// `cryptography` Fernet emits padded tokens and rejects unpadded
+/// ones, so Rust must emit padded tokens too for the two stacks to
+/// read each other's envelopes.
 pub fn fernet_encrypt(key_material: &str, plaintext: &[u8]) -> String {
     let (signing, encryption) = fernet_keys(key_material);
     let mut iv = [0u8; 16];
@@ -120,14 +128,18 @@ pub fn fernet_encrypt(key_material: &str, plaintext: &[u8]) -> String {
     signed.extend_from_slice(&ciphertext);
     let tag = hmac_sha256(&signing, &signed);
     signed.extend_from_slice(&tag);
-    URL_SAFE_NO_PAD.encode(signed)
+    URL_SAFE.encode(signed)
 }
 
 /// Decrypt a Fernet token. Returns `None` on any failure (bad token,
 /// bad signature, bad padding) — the caller maps that to its own error.
+///
+/// Accepts both padded and unpadded base64url (ADR-169): Python's
+/// `cryptography` Fernet emits padded tokens, older Rust envelopes
+/// were unpadded, and both must keep decrypting.
 pub fn fernet_decrypt(key_material: &str, token: &str) -> Option<Vec<u8>> {
     let (signing, encryption) = fernet_keys(key_material);
-    let raw = URL_SAFE_NO_PAD.decode(token).ok()?;
+    let raw = URL_SAFE_NO_PAD.decode(token.trim_end_matches('=')).ok()?;
     if raw.len() < 1 + 8 + 16 + 32 || raw[0] != 0x80 {
         return None;
     }
@@ -152,4 +164,60 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Key material for the interop fixture below. The token was
+    /// produced by Python `cryptography` Fernet (key =
+    /// `base64url(sha256(material))`, the same derivation as
+    /// `fernet_keys`): `Fernet(key).encrypt(b"fernet-interop-fixture")`.
+    /// It is padded (ends `=`); before ADR-169 Rust refused it.
+    const FIXTURE_MATERIAL: &str = "wave9-pr4-fernet-fixture";
+    const PYTHON_PADDED_TOKEN: &str = "gAAAAABrBab-2rfa6tRzCIHvki2vFhAJxMeBuMqfqg_oqM94qiqx_25zTZx4fOd5b33uVK6PDmoVO6dW2F-2EzPOpgZLi5w6BBxMg3M_EPO5ObefV2fw9Io=";
+
+    #[test]
+    fn fernet_decrypts_python_padded_token() {
+        let plain = fernet_decrypt(FIXTURE_MATERIAL, PYTHON_PADDED_TOKEN)
+            .expect("python padded token must decrypt");
+        assert_eq!(plain, b"fernet-interop-fixture");
+    }
+
+    #[test]
+    fn fernet_decrypts_unpadded_legacy_token() {
+        // Older Rust envelopes were unpadded; they must keep working.
+        let legacy = PYTHON_PADDED_TOKEN.trim_end_matches('=');
+        assert!(!legacy.ends_with('='));
+        let plain =
+            fernet_decrypt(FIXTURE_MATERIAL, legacy).expect("unpadded legacy token must decrypt");
+        assert_eq!(plain, b"fernet-interop-fixture");
+    }
+
+    #[test]
+    fn fernet_encrypt_emits_standard_padded_token() {
+        let token = fernet_encrypt(FIXTURE_MATERIAL, b"round-trip");
+        // Standard Fernet: padded base64url, length a multiple of 4,
+        // and Python's `cryptography` Fernet accepts it (verified by
+        // hand against the local venv in the ADR-169 work).
+        assert_eq!(token.len() % 4, 0, "token must be padded: {token}");
+        let raw = URL_SAFE.decode(&token).expect("padded token decodes");
+        assert_eq!(raw[0], 0x80);
+        assert_eq!(
+            fernet_decrypt(FIXTURE_MATERIAL, &token).expect("own token decrypts"),
+            b"round-trip"
+        );
+    }
+
+    #[test]
+    fn fernet_rejects_tampered_token() {
+        let mut token = fernet_encrypt(FIXTURE_MATERIAL, b"round-trip");
+        // Flip one base64url char to a different valid one (the HMAC
+        // must then fail); never assume which char is at that spot.
+        let at = token.as_bytes()[10] as char;
+        let replacement = if at == 'A' { 'B' } else { 'A' };
+        token.replace_range(10..11, &replacement.to_string());
+        assert!(fernet_decrypt(FIXTURE_MATERIAL, &token).is_none());
+    }
 }

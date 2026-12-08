@@ -56,7 +56,7 @@ pub struct UserRow {
     pub is_active: bool,
     pub is_verified: bool,
     pub totp_secret: Option<String>,
-    pub totp_last_step: Option<i64>,
+    pub totp_last_step: Option<i32>,
     pub totp_enabled_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }

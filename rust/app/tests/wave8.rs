@@ -233,8 +233,8 @@ async fn grant(env: &Env, user_id: Uuid, keys: &[&str]) {
         if existing.is_none() {
             env.db
                 .execute(
-                    "INSERT INTO permissions (id, key, created_at) VALUES (?, ?, ?)",
-                    &[perm_id.into_arg(), (*key).into_arg(), now.into_arg()],
+                    "INSERT INTO permissions (id, key) VALUES (?, ?)",
+                    &[perm_id.into_arg(), (*key).into_arg()],
                 )
                 .await
                 .unwrap();

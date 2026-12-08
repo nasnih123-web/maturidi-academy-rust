@@ -633,7 +633,7 @@ pub async fn public_topic_share(
     )
     .await?;
     let row = fetch_topic_by_id(db, id).await?;
-    let share_count: Option<i64> = row.try_get("share_count")?;
+    let share_count: Option<i32> = row.try_get("share_count")?;
     Ok(Json(json!({
         "id": id.to_string(),
         "share_count": share_count.unwrap_or(0),
@@ -2161,7 +2161,7 @@ pub async fn admin_trusted_source_update(
             .collect(),
         _ => Vec::new(),
     };
-    let old_priority: i64 = old.try_get("priority")?;
+    let old_priority: i32 = old.try_get("priority")?;
     let old_citation: bool = old.try_get("citation_required")?;
     let domain = derive_domain(&input.base_url);
     let now = utc_now();
