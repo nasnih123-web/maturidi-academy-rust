@@ -232,7 +232,12 @@ impl AlquranProvider {
                 }
             }
         }
-        let _ = last_err;
+        tracing::warn!(
+            provider = %self.id,
+            url = %url,
+            error = %last_err,
+            "quran provider fetch failed after retries"
+        );
         Err(provider_unavailable(&self.id))
     }
 

@@ -397,7 +397,7 @@ pub fn decrypt_totp_secret(ctx: &Ctx<'_>, envelope_str: &str) -> Result<String, 
 pub async fn claim_totp_step(
     db: &Db,
     user: &UserRow,
-    step: i64,
+    step: i32,
     error_status: u16,
 ) -> Result<(), ApiError> {
     let res = db.execute("UPDATE users SET totp_last_step = ? WHERE id = ? AND (totp_last_step IS NULL OR totp_last_step < ?)", &[(step).into_arg(), (user.id).into_arg(), (step).into_arg()])

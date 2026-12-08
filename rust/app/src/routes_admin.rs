@@ -5054,7 +5054,7 @@ pub async fn get_user_overview(
     let mut donations_recent_out = Vec::new();
     for d in donations_recent {
         let id: Uuid = d.try_get("id")?;
-        let amount: i32 = d.try_get("amount")?;
+        let amount: i64 = d.try_get("amount")?;
         let currency: String = d.try_get("currency")?;
         let gateway: Option<String> = d.try_get("gateway")?;
         let status: String = d.try_get("status")?;
@@ -5675,7 +5675,7 @@ async fn build_timeline(db: &Db, user_id: Uuid, user: &UserRow) -> ApiResult<Vec
         )
         .await?
     {
-        let amount: i32 = d.try_get("amount")?;
+        let amount: i64 = d.try_get("amount")?;
         let currency: String = d.try_get("currency")?;
         let status: String = d.try_get("status")?;
         let gateway: Option<String> = d.try_get("gateway")?;

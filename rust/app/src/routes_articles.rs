@@ -468,7 +468,7 @@ pub async fn public_share(
     )
     .await?;
     let row = fetch_article_by_id(db, id).await?;
-    let share_count: Option<i64> = row.try_get("share_count")?;
+    let share_count: Option<i32> = row.try_get("share_count")?;
     Ok(Json(json!({
         "slug": slug,
         "share_count": share_count.unwrap_or(0),

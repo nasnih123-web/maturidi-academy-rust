@@ -80,7 +80,10 @@ fn hotp(secret: &[u8], counter: u64) -> String {
 /// Verify a TOTP code like `pyotp.TOTP(secret).verify(code, valid_window=1)`,
 /// returning the matched step counter, or `None` when invalid/expired.
 /// Steps are checked oldest-first, matching `verify_totp_step`.
-pub fn verify_totp_step(secret: &str, code: &str, now_unix: i64) -> Option<i64> {
+/// The step is i32 because the Postgres column is INTEGER (ADR-171);
+/// the counter only reaches i32::MAX in 2038, the same bound Python's
+/// `Integer` column has.
+pub fn verify_totp_step(secret: &str, code: &str, now_unix: i64) -> Option<i32> {
     let key = base32_decode(secret)?;
     if key.is_empty() {
         return None;
@@ -90,7 +93,9 @@ pub fn verify_totp_step(secret: &str, code: &str, now_unix: i64) -> Option<i64> 
         return None;
     }
     let current = now_unix.div_euclid(TOTP_STEP_SECONDS);
-    ((current - 1)..=(current + 1)).find(|&step| hotp(&key, step as u64) == code)
+    ((current - 1)..=(current + 1))
+        .find(|&step| hotp(&key, step as u64) == code)
+        .map(|step| step as i32)
 }
 
 /// `pyotp.TOTP(secret).provisioning_uri(name=account, issuer_name=...)`.
